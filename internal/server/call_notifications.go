@@ -230,28 +230,24 @@ func sendCallNotification(ctx context.Context, channel string, config map[string
 }
 
 func renderCallWebhookTemplate(template string, message IncomingCallNotification) string {
-	rendered := message.Text()
-	if strings.TrimSpace(template) != "" {
-		replacements := map[string]string{
-			"{{text}}":         rendered,
-			"{{content}}":      message.DetailText(),
-			"{{event}}":        "call.received",
-			"{{timestamp}}":    message.Time.UTC().Format(time.RFC3339),
-			"{{time}}":         message.Time.Local().Format("2006-01-02 15:04:05"),
-			"{{number}}":       message.Caller,
-			"{{caller}}":       message.Caller,
-			"{{called}}":       message.Called,
-			"{{device_id}}":    message.DeviceID,
-			"{{device_name}}":  message.DeviceName,
-			"{{device_label}}": message.DeviceLabel,
-			"{{environment}}":  message.Environment,
-		}
-		for placeholder, value := range replacements {
-			template = strings.ReplaceAll(template, placeholder, value)
-		}
-		return template
+	if strings.TrimSpace(template) == "" {
+		return message.Text()
 	}
-	return rendered
+	return strings.NewReplacer(
+		"{{title}}", message.Title(),
+		"{{text}}", message.Text(),
+		"{{content}}", message.DetailText(),
+		"{{event}}", "call.received",
+		"{{timestamp}}", message.Time.UTC().Format(time.RFC3339),
+		"{{time}}", message.Time.Local().Format("2006-01-02 15:04:05"),
+		"{{number}}", message.Caller,
+		"{{caller}}", message.Caller,
+		"{{called}}", message.Called,
+		"{{device_id}}", message.DeviceID,
+		"{{device_name}}", message.DeviceName,
+		"{{device_label}}", message.DeviceLabel,
+		"{{environment}}", message.Environment,
+	).Replace(template)
 }
 
 func sendCallWebhookNotification(ctx context.Context, config map[string]any, message IncomingCallNotification) error {
@@ -259,18 +255,27 @@ func sendCallWebhookNotification(ctx context.Context, config map[string]any, mes
 		return nil
 	}
 	template := configString(config, "text_template")
-	rendered := renderCallWebhookTemplate(template, message)
-	payload, _ := json.Marshal(map[string]any{
-		"event":        "call.received",
-		"message":      rendered,
-		"timestamp":    message.Time.UTC().Format(time.RFC3339),
-		"device_id":    message.DeviceID,
-		"device_name":  message.DeviceName,
-		"device_label": message.DeviceLabel,
-		"caller":       message.Caller,
-		"called":       message.Called,
-		"environment":  message.Environment,
-	})
+	var payload []byte
+	if payloadTemplate := strings.TrimSpace(configString(config, "payload_template")); payloadTemplate != "" {
+		var err error
+		payload, err = renderWebhookPayload(payloadTemplate, webhookCallValues(template, message))
+		if err != nil {
+			return err
+		}
+	} else {
+		rendered := renderCallWebhookTemplate(template, message)
+		payload, _ = json.Marshal(map[string]any{
+			"event":        "call.received",
+			"message":      rendered,
+			"timestamp":    message.Time.UTC().Format(time.RFC3339),
+			"device_id":    message.DeviceID,
+			"device_name":  message.DeviceName,
+			"device_label": message.DeviceLabel,
+			"caller":       message.Caller,
+			"called":       message.Called,
+			"environment":  message.Environment,
+		})
+	}
 	timeout := durationMilliseconds(configInt(config, "timeout_ms"), 5*time.Second)
 	client, err := restrictedHTTPClient(ctx, timeout, "")
 	if err != nil {
