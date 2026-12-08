@@ -1024,9 +1024,11 @@ func parseSIPInfoDTMF(req *sipMessage) byte {
 func (s *sipSession) handleIncomingMessage(req *sipMessage) {
 	from := req.value("From")
 	if !s.cfg.IsCallerAllowed(from) {
+		s.gateway.logger.Warn("SIP MESSAGE rejected (caller not in allowlist)", "from", from, "target_uri", s.cfg.TargetURI)
 		_ = s.writeRaw(buildSIPResponse(req, 403, "Forbidden", s.fromTag, nil, nil))
 		return
 	}
+	s.gateway.logger.Info("SIP MESSAGE received", "from", from, "content_type", req.value("Content-Type"), "body_len", len(req.Body))
 	_ = s.writeRaw(buildSIPResponse(req, 200, "OK", s.fromTag, nil, nil))
 
 	replyTarget := canonicalAOR(from)
@@ -1128,7 +1130,9 @@ func validDialNumber(v string) bool {
 
 func (s *sipSession) handleIncomingInvite(req *sipMessage) {
 	from := req.value("From")
+	s.gateway.logger.Info("SIP incoming INVITE received", "from", from, "call_id", req.value("Call-ID"))
 	if !s.cfg.IsCallerAllowed(from) {
+		s.gateway.logger.Warn("SIP INVITE rejected (403 caller not in allowlist)", "from", from, "target_uri", s.cfg.TargetURI)
 		_ = s.writeRaw(buildSIPResponse(req, 403, "Forbidden", s.fromTag, nil, nil))
 		return
 	}
@@ -1136,14 +1140,18 @@ func (s *sipSession) handleIncomingInvite(req *sipMessage) {
 	s.gateway.callMu.Lock()
 	if s.gateway.activeCall != nil {
 		s.gateway.callMu.Unlock()
+		s.gateway.logger.Warn("SIP INVITE rejected (486 busy)", "from", from)
 		_ = s.writeRaw(buildSIPResponse(req, 486, "Busy Here", s.fromTag, nil, nil))
 		return
 	}
+
+	_ = s.writeRaw(buildSIPResponse(req, 100, "Trying", "", nil, nil))
 
 	sipCallID := strings.TrimSpace(req.value("Call-ID"))
 	rtp, err := newRTPSession(s.localBindIP(), s.cfg.RTPPortMin, s.cfg.RTPPortMax)
 	if err != nil {
 		s.gateway.callMu.Unlock()
+		s.gateway.logger.Warn("SIP INVITE failed to open RTP socket (500)", "error", err)
 		_ = s.writeRaw(buildSIPResponse(req, 500, "Server Internal Error", s.fromTag, nil, nil))
 		return
 	}
@@ -1151,6 +1159,7 @@ func (s *sipSession) handleIncomingInvite(req *sipMessage) {
 		if err := rtp.configureRemote(req.Body); err != nil {
 			s.gateway.callMu.Unlock()
 			_ = rtp.Close()
+			s.gateway.logger.Warn("SIP INVITE SDP rejected (488); check Linphone media encryption is None/Optional", "error", err)
 			_ = s.writeRaw(buildSIPResponse(req, 488, "Not Acceptable Here", s.fromTag, nil, nil))
 			return
 		}

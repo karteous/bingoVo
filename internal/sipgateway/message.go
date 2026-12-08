@@ -260,6 +260,13 @@ func buildSIPResponse(req *sipMessage, status int, reason, localTag string, extr
 		b.WriteString(cseq)
 		b.WriteString("\r\n")
 	}
+	if status > 100 && status < 300 {
+		for _, rr := range req.values("Record-Route") {
+			b.WriteString("Record-Route: ")
+			b.WriteString(rr)
+			b.WriteString("\r\n")
+		}
+	}
 	for _, h := range extraHeaders {
 		if strings.TrimSpace(h) != "" {
 			b.WriteString(h)
