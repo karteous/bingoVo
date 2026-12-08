@@ -1271,10 +1271,32 @@ func (bc *bridgeCall) onSIPDTMF(digit byte) {
 }
 
 func (bc *bridgeCall) sendSIPInvite(ctx context.Context, displayName string) (answered bool, err error) {
+	answered, statusCode, err := bc.sendSIPInviteAttempt(ctx, displayName, true)
+	if !answered && statusCode == 488 && ctx.Err() == nil {
+		// Callee rejected SRTP (488); retry once with plain RTP/AVP.
+		bc.gateway.logger.Info("SIP INVITE got 488 for SRTP offer; retrying with plain RTP/AVP")
+		if bc.rtp != nil {
+			_ = bc.rtp.Close()
+			bc.rtp = nil
+		}
+		if bc.session != nil && bc.sipCallID != "" {
+			bc.session.dialogMu.Lock()
+			delete(bc.session.dialogs, bc.sipCallID)
+			bc.session.dialogMu.Unlock()
+		}
+		answered, _, err = bc.sendSIPInviteAttempt(ctx, displayName, false)
+	}
+	return answered, err
+}
+
+func (bc *bridgeCall) sendSIPInviteAttempt(ctx context.Context, displayName string, offerSRTP bool) (answered bool, statusCode int, err error) {
 	s := bc.session
 	rtp, err := newRTPSession(s.localBindIP(), s.cfg.RTPPortMin, s.cfg.RTPPortMax)
 	if err != nil {
-		return false, err
+		return false, 0, err
+	}
+	if offerSRTP {
+		_ = rtp.enableOfferSRTP()
 	}
 	bc.rtp = rtp
 
@@ -1320,24 +1342,24 @@ func (bc *bridgeCall) sendSIPInvite(ctx context.Context, displayName string) (an
 	branch := "z9hG4bK" + randomHex(8)
 	resp, err := bc.waitInviteFinal(ctx, cseq, branch, buildInv(cseq, branch, ""))
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if resp.StatusCode == 401 || resp.StatusCode == 407 {
 		ch, ok := selectDigestChallenge(resp)
 		if !ok {
-			return false, fmt.Errorf("SIP INVITE rejected: %d %s", resp.StatusCode, resp.Reason)
+			return false, resp.StatusCode, fmt.Errorf("SIP INVITE rejected: %d %s", resp.StatusCode, resp.Reason)
 		}
 		cseq = s.nextCSeq()
 		branch = "z9hG4bK" + randomHex(8)
 		authHdr := buildDigestAuthorizationHeader(ch, s.cfg.EffectiveAuthUsername(), s.cfg.Password, "INVITE", s.cfg.TargetURI, randomHex(8), 1)
 		resp, err = bc.waitInviteFinal(ctx, cseq, branch, buildInv(cseq, branch, authHdr))
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return false, fmt.Errorf("callee rejected/unavailable: %d %s", resp.StatusCode, resp.Reason)
+		return false, resp.StatusCode, fmt.Errorf("callee rejected/unavailable: %d %s", resp.StatusCode, resp.Reason)
 	}
 
 	if to := resp.value("To"); to != "" {
@@ -1354,12 +1376,12 @@ func (bc *bridgeCall) sendSIPInvite(ctx context.Context, displayName string) (an
 		if err := rtp.configureRemote(resp.Body); err != nil {
 			bc.sendDialogACK(cseq)
 			bc.sendDialogBYE()
-			return false, err
+			return false, resp.StatusCode, err
 		}
 	}
 	bc.sendDialogACK(cseq)
 	rtp.SendPunch()
-	return true, nil
+	return true, resp.StatusCode, nil
 }
 
 func (bc *bridgeCall) waitInviteFinal(ctx context.Context, cseq uint32, branch string, raw []byte) (*sipMessage, error) {

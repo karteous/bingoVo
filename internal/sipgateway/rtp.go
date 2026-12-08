@@ -28,6 +28,11 @@ type rtpSession struct {
 	codec       string
 	payloadType byte
 	dtmfPT      byte
+	mediaProto  string
+	localOffers []sdpCrypto
+	txCrypto    *sdpCrypto
+	txSRTP      *srtpContext
+	rxSRTP      *srtpContext
 
 	writeMu   sync.Mutex
 	pending   []int16
@@ -113,21 +118,57 @@ func (s *rtpSession) DTMF() <-chan byte {
 	return s.dtmfCh
 }
 
+func (s *rtpSession) enableOfferSRTP() error {
+	c1, err := generateSDPCrypto(1, srtpSuiteAESCM128HMACSHA180)
+	if err != nil {
+		return err
+	}
+	c2, err := generateSDPCrypto(2, srtpSuiteAESCM128HMACSHA132)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.localOffers = []sdpCrypto{c1, c2}
+	s.mediaProto = "RTP/SAVP"
+	s.mu.Unlock()
+	return nil
+}
+
 func (s *rtpSession) offerSDP(advertiseIP net.IP) []byte {
-	return s.buildSDP(advertiseIP, "8 0 101", []string{
+	s.mu.RLock()
+	offers := append([]sdpCrypto(nil), s.localOffers...)
+	proto := s.mediaProto
+	s.mu.RUnlock()
+
+	attrs := []string{
 		"a=rtpmap:8 PCMA/8000",
 		"a=rtpmap:0 PCMU/8000",
 		"a=rtpmap:101 telephone-event/8000",
 		"a=fmtp:101 0-15",
-	})
+	}
+	if len(offers) > 0 {
+		if proto == "" {
+			proto = "RTP/SAVP"
+		}
+		for _, c := range offers {
+			attrs = append(attrs, c.AttributeLine())
+		}
+	} else {
+		proto = "RTP/AVP"
+	}
+	return s.buildSDP(advertiseIP, proto, "8 0 101", attrs)
 }
 
 func (s *rtpSession) answerSDP(advertiseIP net.IP) []byte {
 	s.mu.RLock()
 	codec, pt, dtmfPT := s.codec, s.payloadType, s.dtmfPT
+	proto, txCrypto := s.mediaProto, s.txCrypto
 	s.mu.RUnlock()
 	if codec == "" {
 		return s.offerSDP(advertiseIP)
+	}
+	if proto == "" {
+		proto = "RTP/AVP"
 	}
 	formats := strconv.Itoa(int(pt))
 	attrs := []string{fmt.Sprintf("a=rtpmap:%d %s/8000", pt, codec)}
@@ -138,10 +179,16 @@ func (s *rtpSession) answerSDP(advertiseIP net.IP) []byte {
 			fmt.Sprintf("a=fmtp:%d 0-15", dtmfPT),
 		)
 	}
-	return s.buildSDP(advertiseIP, formats, attrs)
+	if txCrypto != nil {
+		attrs = append(attrs, txCrypto.AttributeLine())
+	}
+	return s.buildSDP(advertiseIP, proto, formats, attrs)
 }
 
-func (s *rtpSession) buildSDP(advertiseIP net.IP, formats string, attrs []string) []byte {
+func (s *rtpSession) buildSDP(advertiseIP net.IP, proto, formats string, attrs []string) []byte {
+	if proto == "" {
+		proto = "RTP/AVP"
+	}
 	ip := advertiseIP
 	if ip == nil || ip.IsUnspecified() {
 		if addr, ok := s.conn.LocalAddr().(*net.UDPAddr); ok {
@@ -166,7 +213,7 @@ func (s *rtpSession) buildSDP(advertiseIP net.IP, formats string, attrs []string
 		"s=VoCat",
 		fmt.Sprintf("c=IN %s %s", family, ipStr),
 		"t=0 0",
-		fmt.Sprintf("m=audio %d RTP/AVP %s", port, formats),
+		fmt.Sprintf("m=audio %d %s %s", port, proto, formats),
 	}
 	lines = append(lines, attrs...)
 	lines = append(lines, "a=ptime:20", "a=sendrecv", "")
@@ -174,7 +221,7 @@ func (s *rtpSession) buildSDP(advertiseIP net.IP, formats string, attrs []string
 }
 
 func (s *rtpSession) configureRemote(sdp []byte) error {
-	ip, port, formats, mappings, err := parseAudioSDP(sdp)
+	parsed, err := parseAudioSDP(sdp)
 	if err != nil {
 		return err
 	}
@@ -182,12 +229,12 @@ func (s *rtpSession) configureRemote(sdp []byte) error {
 	var payload byte
 	var dtmfPT byte
 
-	for _, f := range formats {
+	for _, f := range parsed.Formats {
 		pt, parseErr := strconv.Atoi(f)
 		if parseErr != nil || pt < 0 || pt > 127 {
 			continue
 		}
-		name := strings.ToUpper(mappings[pt])
+		name := strings.ToUpper(parsed.Mappings[pt])
 		if name == "" {
 			switch pt {
 			case 0:
@@ -208,21 +255,104 @@ func (s *rtpSession) configureRemote(sdp []byte) error {
 	if codec == "" {
 		return errors.New("sipgateway: remote SDP has no supported audio codec (PCMA/PCMU)")
 	}
+
+	var rxSRTP *srtpContext
+	var txSRTP *srtpContext
+	var txCrypto *sdpCrypto
+	isSecure := strings.HasPrefix(parsed.Proto, "RTP/SAVP")
+	if isSecure {
+		if len(parsed.Cryptos) == 0 {
+			return fmt.Errorf("sipgateway: %s requires SDES a=crypto line", parsed.Proto)
+		}
+		s.mu.RLock()
+		offers := append([]sdpCrypto(nil), s.localOffers...)
+		s.mu.RUnlock()
+
+		var selectedRemote *sdpCrypto
+		var matchedLocal *sdpCrypto
+		if len(offers) > 0 {
+			for i := range parsed.Cryptos {
+				rc := &parsed.Cryptos[i]
+				for j := range offers {
+					if offers[j].Tag == rc.Tag && strings.EqualFold(offers[j].Suite, rc.Suite) {
+						selectedRemote = rc
+						matchedLocal = &offers[j]
+						break
+					}
+				}
+				if selectedRemote != nil {
+					break
+				}
+			}
+			if selectedRemote == nil {
+				for i := range parsed.Cryptos {
+					rc := &parsed.Cryptos[i]
+					for j := range offers {
+						if strings.EqualFold(offers[j].Suite, rc.Suite) {
+							selectedRemote = rc
+							matchedLocal = &offers[j]
+							break
+						}
+					}
+					if selectedRemote != nil {
+						break
+					}
+				}
+			}
+		} else {
+			selectedRemote = &parsed.Cryptos[0]
+			gen, genErr := generateSDPCrypto(selectedRemote.Tag, selectedRemote.Suite)
+			if genErr != nil {
+				return genErr
+			}
+			matchedLocal = &gen
+		}
+		if selectedRemote == nil || matchedLocal == nil {
+			return errors.New("sipgateway: no matching SRTP crypto suite")
+		}
+		var srtpErr error
+		rxSRTP, srtpErr = newSRTPContext(selectedRemote.Suite, selectedRemote.MasterKey, selectedRemote.MasterSalt)
+		if srtpErr != nil {
+			return srtpErr
+		}
+		txSRTP, srtpErr = newSRTPContext(matchedLocal.Suite, matchedLocal.MasterKey, matchedLocal.MasterSalt)
+		if srtpErr != nil {
+			return srtpErr
+		}
+		txCrypto = matchedLocal
+	}
+
 	s.mu.Lock()
-	s.remote = &net.UDPAddr{IP: ip, Port: port}
+	s.remote = &net.UDPAddr{IP: parsed.IP, Port: parsed.Port}
 	s.codec = codec
 	s.payloadType = payload
 	if dtmfPT != 0 {
 		s.dtmfPT = dtmfPT
 	}
+	s.mediaProto = parsed.Proto
+	s.rxSRTP = rxSRTP
+	s.txSRTP = txSRTP
+	s.txCrypto = txCrypto
 	s.mu.Unlock()
 	return nil
 }
 
-func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
+type parsedAudioSDP struct {
+	IP       net.IP
+	Port     int
+	Proto    string
+	Formats  []string
+	Mappings map[int]string
+	Cryptos  []sdpCrypto
+}
+
+func parseAudioSDP(body []byte) (parsedAudioSDP, error) {
 	var sessionIP, mediaIP net.IP
 	var port int
+	var proto string
+	var unsupportedProto string
 	var formats []string
+	var cryptos []sdpCrypto
 	mappings := make(map[int]string)
 	inAudio := false
 
@@ -231,10 +361,18 @@ func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
 		switch {
 		case strings.HasPrefix(line, "m="):
 			fields := strings.Fields(strings.TrimPrefix(line, "m="))
-			inAudio = len(fields) >= 4 && strings.EqualFold(fields[0], "audio") && strings.Contains(strings.ToUpper(fields[2]), "RTP/AVP")
-			if inAudio {
-				port, _ = strconv.Atoi(strings.Split(fields[1], "/")[0])
-				formats = append([]string(nil), fields[3:]...)
+			inAudio = false
+			if len(fields) >= 4 && strings.EqualFold(fields[0], "audio") {
+				candProto := strings.ToUpper(fields[2])
+				switch candProto {
+				case "RTP/AVP", "RTP/AVPF", "RTP/SAVP", "RTP/SAVPF":
+					inAudio = true
+					proto = candProto
+					port, _ = strconv.Atoi(strings.Split(fields[1], "/")[0])
+					formats = append([]string(nil), fields[3:]...)
+				default:
+					unsupportedProto = candProto
+				}
 			}
 		case strings.HasPrefix(line, "c="):
 			fields := strings.Fields(strings.TrimPrefix(line, "c="))
@@ -253,15 +391,29 @@ func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
 					mappings[pt] = strings.Split(fields[1], "/")[0]
 				}
 			}
+		case inAudio && strings.HasPrefix(strings.ToLower(line), "a=crypto:"):
+			if c, ok := parseSDPCryptoLine(line); ok {
+				cryptos = append(cryptos, c)
+			}
 		}
 	}
 	if mediaIP == nil {
 		mediaIP = sessionIP
 	}
 	if mediaIP == nil || port < 1 || port > 65535 || len(formats) == 0 {
-		return nil, 0, nil, nil, errors.New("sipgateway: remote SDP has no usable audio endpoint")
+		if unsupportedProto != "" {
+			return parsedAudioSDP{}, fmt.Errorf("sipgateway: unsupported audio transport %q (only RTP/AVP, RTP/AVPF, RTP/SAVP, RTP/SAVPF supported)", unsupportedProto)
+		}
+		return parsedAudioSDP{}, errors.New("sipgateway: remote SDP has no usable audio endpoint")
 	}
-	return mediaIP, port, formats, mappings, nil
+	return parsedAudioSDP{
+		IP:       mediaIP,
+		Port:     port,
+		Proto:    proto,
+		Formats:  formats,
+		Mappings: mappings,
+		Cryptos:  cryptos,
+	}, nil
 }
 
 // SendPunch transmits two silent RTP frames so stateful firewalls/NATs open the return path.
@@ -298,6 +450,7 @@ func (s *rtpSession) WritePCM(samples []int16) error {
 		remote = &cp
 	}
 	codec, pt := s.codec, s.payloadType
+	txSRTP := s.txSRTP
 	s.mu.RUnlock()
 	if remote == nil || codec == "" {
 		return errors.New("sipgateway: RTP media is not negotiated")
@@ -320,7 +473,15 @@ func (s *rtpSession) WritePCM(samples []int16) error {
 				pkt[12+i] = linearToMuLaw(sample)
 			}
 		}
-		if _, err := s.conn.WriteToUDP(pkt, remote); err != nil {
+		wire := pkt
+		if txSRTP != nil {
+			protected, srtpErr := txSRTP.Protect(pkt)
+			if srtpErr != nil {
+				return srtpErr
+			}
+			wire = protected
+		}
+		if _, err := s.conn.WriteToUDP(wire, remote); err != nil {
 			return fmt.Errorf("sipgateway: send RTP: %w", err)
 		}
 		s.pending = s.pending[rtpPacketSamples:]
@@ -340,14 +501,13 @@ func (s *rtpSession) receiveLoop() {
 		if n < 12 || buf[0]>>6 != 2 {
 			continue
 		}
-		pt := buf[1] & 0x7f
-		ts := binary.BigEndian.Uint32(buf[4:8])
 
 		s.mu.Lock()
 		remote := s.remote
 		codec := s.codec
 		expectedPT := s.payloadType
 		dtmfPT := s.dtmfPT
+		rxSRTP := s.rxSRTP
 		if remote != nil && remote.IP.Equal(src.IP) && remote.Port != src.Port {
 			// Symmetric RTP: learn the remote NAT/relay source port.
 			remote.Port = src.Port
@@ -358,18 +518,30 @@ func (s *rtpSession) receiveLoop() {
 			continue
 		}
 
-		headerLen := 12 + int(buf[0]&0x0f)*4
-		if buf[0]&0x10 != 0 {
-			if n < headerLen+4 {
+		rawPkt := buf[:n]
+		if rxSRTP != nil {
+			plain, unprotectErr := rxSRTP.Unprotect(rawPkt)
+			if unprotectErr != nil {
 				continue
 			}
-			extWords := int(binary.BigEndian.Uint16(buf[headerLen+2 : headerLen+4]))
+			rawPkt = plain
+		}
+
+		pt := rawPkt[1] & 0x7f
+		ts := binary.BigEndian.Uint32(rawPkt[4:8])
+
+		headerLen := 12 + int(rawPkt[0]&0x0f)*4
+		if rawPkt[0]&0x10 != 0 {
+			if len(rawPkt) < headerLen+4 {
+				continue
+			}
+			extWords := int(binary.BigEndian.Uint16(rawPkt[headerLen+2 : headerLen+4]))
 			headerLen += 4 + extWords*4
 		}
-		if headerLen >= n {
+		if headerLen >= len(rawPkt) {
 			continue
 		}
-		payload := buf[headerLen:n]
+		payload := rawPkt[headerLen:]
 
 		if dtmfPT != 0 && pt == dtmfPT {
 			s.handleDTMFPacket(ts, payload)

@@ -470,3 +470,267 @@ func TestGatewayEndToEndRegisterIncomingAndMessageDial(t *testing.T) {
 		t.Fatalf("expected dialed dev1:10086, got %v", dialed)
 	}
 }
+
+func TestSRTPProtectUnprotectAndTamper(t *testing.T) {
+	for _, suite := range []string{srtpSuiteAESCM128HMACSHA180, srtpSuiteAESCM128HMACSHA132} {
+		c, err := generateSDPCrypto(1, suite)
+		if err != nil {
+			t.Fatalf("generateSDPCrypto %s: %v", suite, err)
+		}
+		parsed, ok := parseSDPCryptoLine(c.AttributeLine())
+		if !ok || parsed.Tag != 1 || parsed.Suite != suite {
+			t.Fatalf("parseSDPCryptoLine failed: ok=%v parsed=%+v", ok, parsed)
+		}
+
+		tx, err := newSRTPContext(suite, parsed.MasterKey, parsed.MasterSalt)
+		if err != nil {
+			t.Fatalf("newSRTPContext tx: %v", err)
+		}
+		rx, err := newSRTPContext(suite, parsed.MasterKey, parsed.MasterSalt)
+		if err != nil {
+			t.Fatalf("newSRTPContext rx: %v", err)
+		}
+
+		pkt := make([]byte, 12+160)
+		pkt[0] = 0x80
+		pkt[1] = 8
+		binary.BigEndian.PutUint16(pkt[2:4], 65535)
+		binary.BigEndian.PutUint32(pkt[4:8], 160)
+		binary.BigEndian.PutUint32(pkt[8:12], 0xdeadbeef)
+		for i := 12; i < len(pkt); i++ {
+			pkt[i] = byte(i)
+		}
+
+		enc, err := tx.Protect(pkt)
+		if err != nil {
+			t.Fatalf("Protect: %v", err)
+		}
+		dec, err := rx.Unprotect(enc)
+		if err != nil {
+			t.Fatalf("Unprotect: %v", err)
+		}
+		if !bytes.Equal(dec, pkt) {
+			t.Fatalf("decrypted packet mismatch for %s", suite)
+		}
+
+		// Verify sequence rollover across 65535 -> 0.
+		pkt2 := append([]byte(nil), pkt...)
+		binary.BigEndian.PutUint16(pkt2[2:4], 0)
+		enc2, err := tx.Protect(pkt2)
+		if err != nil {
+			t.Fatalf("Protect rollover: %v", err)
+		}
+		dec2, err := rx.Unprotect(enc2)
+		if err != nil || !bytes.Equal(dec2, pkt2) {
+			t.Fatalf("Unprotect rollover failed: err=%v", err)
+		}
+
+		// Tampering must fail authentication.
+		tampered := append([]byte(nil), enc2...)
+		tampered[15] ^= 0x01
+		if _, err := rx.Unprotect(tampered); err == nil {
+			t.Fatalf("expected tampered packet to fail auth for %s", suite)
+		}
+	}
+}
+
+func TestSDES_SRTP_RTPSessionRoundTrip(t *testing.T) {
+	ip := net.ParseIP("127.0.0.1")
+	offerer, err := newRTPSession(ip, 0, 0)
+	if err != nil {
+		t.Fatalf("offerer: %v", err)
+	}
+	defer offerer.Close()
+	if err := offerer.enableOfferSRTP(); err != nil {
+		t.Fatalf("enableOfferSRTP: %v", err)
+	}
+
+	answerer, err := newRTPSession(ip, 0, 0)
+	if err != nil {
+		t.Fatalf("answerer: %v", err)
+	}
+	defer answerer.Close()
+
+	offer := offerer.offerSDP(ip)
+	if !bytes.Contains(offer, []byte("RTP/SAVP")) || !bytes.Contains(offer, []byte("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:")) {
+		t.Fatalf("expected SRTP offer SDP, got:\n%s", string(offer))
+	}
+	if err := answerer.configureRemote(offer); err != nil {
+		t.Fatalf("answerer configureRemote: %v", err)
+	}
+	answer := answerer.answerSDP(ip)
+	if !bytes.Contains(answer, []byte("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:")) {
+		t.Fatalf("expected SRTP answer SDP, got:\n%s", string(answer))
+	}
+	if err := offerer.configureRemote(answer); err != nil {
+		t.Fatalf("offerer configureRemote: %v", err)
+	}
+
+	if err := offerer.WritePCM(GenerateTonePCM(440, 20)); err != nil {
+		t.Fatalf("offerer WritePCM: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	got, err := answerer.ReadPCM(ctx)
+	if err != nil || len(got) != rtpPacketSamples {
+		t.Fatalf("answerer ReadPCM failed: len=%d err=%v", len(got), err)
+	}
+}
+
+func TestGatewayInboundSRTPInviteAndFallback488(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	var port int
+	_, _ = fmt.Sscanf(portStr, "%d", &port)
+
+	serverConnCh := make(chan net.Conn, 1)
+	go func() {
+		if c, acceptErr := ln.Accept(); acceptErr == nil {
+			serverConnCh <- c
+		}
+	}()
+
+	backend := &mockBackend{
+		devices: []DeviceBrief{{ID: "dev1", Name: "SIM1", Online: true, Transport: "cellular"}},
+		alive:   true,
+	}
+	gw := New(backend, nil)
+	gw.ApplyConfig(Config{
+		Enabled:         true,
+		Server:          "127.0.0.1",
+		Port:            port,
+		Transport:       "tcp",
+		Network:         "ipv4",
+		Domain:          "sip.test",
+		Username:        "biingovo",
+		Password:        "pw123",
+		TargetURI:       "sip:hausng@sip.test",
+		RegisterExpires: 300,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gw.Start(ctx)
+
+	var srvConn net.Conn
+	select {
+	case srvConn = <-serverConnCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("gateway did not connect")
+	}
+	defer srvConn.Close()
+	br := bufio.NewReader(srvConn)
+
+	reg, err := readSIPMessage(br)
+	if err != nil || reg.Method != "REGISTER" {
+		t.Fatalf("expected REGISTER, got %+v err=%v", reg, err)
+	}
+	_, _ = srvConn.Write(buildSIPResponse(reg, 200, "OK", "srv1", []string{"Expires: 300"}, nil))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for gw.Status().State != "registered" && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 1. Simulate iOS Linphone calling biingovo with RTP/SAVPF + a=crypto + Record-Route.
+	callerRTP, err := newRTPSession(net.ParseIP("127.0.0.1"), 0, 0)
+	if err != nil {
+		t.Fatalf("callerRTP: %v", err)
+	}
+	defer callerRTP.Close()
+	if err := callerRTP.enableOfferSRTP(); err != nil {
+		t.Fatalf("callerRTP enableOfferSRTP: %v", err)
+	}
+	offer := bytes.Replace(callerRTP.offerSDP(net.ParseIP("127.0.0.1")), []byte("RTP/SAVP "), []byte("RTP/SAVPF "), 1)
+
+	inInv := buildSIPRequest("INVITE", "sip:biingovo@127.0.0.1", []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:5060;branch=z9hG4bKin1",
+		"Record-Route: <sip:127.0.0.1;lr>",
+		"Max-Forwards: 70",
+		"From: <sip:hausng@sip.test>;tag=ios1",
+		"To: <sip:biingovo@sip.test>",
+		"Call-ID: inbound-srtp-1",
+		"CSeq: 1 INVITE",
+		"Contact: <sip:hausng@127.0.0.1>",
+		"Content-Type: application/sdp",
+	}, offer)
+	_, _ = srvConn.Write(inInv)
+
+	var resp200 *sipMessage
+	for {
+		m, readErr := readSIPMessage(br)
+		if readErr != nil {
+			t.Fatalf("read response to inbound SRTP INVITE: %v", readErr)
+		}
+		if m.StatusCode == 100 {
+			continue
+		}
+		resp200 = m
+		break
+	}
+	if resp200.StatusCode != 200 {
+		t.Fatalf("expected 200 OK for RTP/SAVPF INVITE, got %d %s", resp200.StatusCode, resp200.Reason)
+	}
+	if resp200.value("Record-Route") != "<sip:127.0.0.1;lr>" {
+		t.Fatalf("expected Record-Route preserved in 200 OK, got %q", resp200.value("Record-Route"))
+	}
+	if !bytes.Contains(resp200.Body, []byte("RTP/SAVPF")) || !bytes.Contains(resp200.Body, []byte("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:")) {
+		t.Fatalf("expected RTP/SAVPF + a=crypto in 200 OK SDP, got:\n%s", string(resp200.Body))
+	}
+
+	// Hang up inbound call cleanly.
+	_, _ = srvConn.Write(buildSIPRequest("BYE", "sip:biingovo@127.0.0.1", []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:5060;branch=z9hG4bKbye2",
+		"Max-Forwards: 70",
+		"From: <sip:hausng@sip.test>;tag=ios1",
+		"To: " + resp200.value("To"),
+		"Call-ID: inbound-srtp-1",
+		"CSeq: 2 BYE",
+	}, nil))
+	byeResp, err := readSIPMessage(br)
+	if err != nil || byeResp.StatusCode != 200 {
+		t.Fatalf("expected 200 OK for BYE, got %+v err=%v", byeResp, err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// 2. Outbound TestCall: first INVITE offers RTP/SAVP -> mock returns 488 -> gateway retries plain RTP/AVP.
+	if err := gw.TestCall(context.Background()); err != nil {
+		t.Fatalf("TestCall: %v", err)
+	}
+	inv1, err := readSIPMessage(br)
+	if err != nil || inv1.Method != "INVITE" || !bytes.Contains(inv1.Body, []byte("RTP/SAVP")) {
+		t.Fatalf("expected first INVITE with RTP/SAVP, got %+v err=%v", inv1, err)
+	}
+	_, _ = srvConn.Write(buildSIPResponse(inv1, 488, "Not Acceptable Here", "ios2", nil, nil))
+
+	ack1, err := readSIPMessage(br)
+	if err != nil || ack1.Method != "ACK" {
+		t.Fatalf("expected ACK for 488, got %+v err=%v", ack1, err)
+	}
+
+	inv2, err := readSIPMessage(br)
+	if err != nil || inv2.Method != "INVITE" || !bytes.Contains(inv2.Body, []byte("RTP/AVP")) {
+		t.Fatalf("expected fallback INVITE with RTP/AVP, got %+v err=%v", inv2, err)
+	}
+	plainPeer, err := newRTPSession(net.ParseIP("127.0.0.1"), 0, 0)
+	if err != nil {
+		t.Fatalf("plainPeer: %v", err)
+	}
+	defer plainPeer.Close()
+	if err := plainPeer.configureRemote(inv2.Body); err != nil {
+		t.Fatalf("plainPeer configureRemote: %v", err)
+	}
+	_, _ = srvConn.Write(buildSIPResponse(inv2, 200, "OK", "ios2", []string{
+		"Contact: <sip:hausng@127.0.0.1>",
+		"Content-Type: application/sdp",
+	}, plainPeer.answerSDP(net.ParseIP("127.0.0.1"))))
+	ack2, err := readSIPMessage(br)
+	if err != nil || ack2.Method != "ACK" {
+		t.Fatalf("expected ACK for 200 OK, got %+v err=%v", ack2, err)
+	}
+}
