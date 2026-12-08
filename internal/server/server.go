@@ -23,6 +23,7 @@ import (
 	"vocat/internal/extensions"
 	"vocat/internal/httpsmode"
 	"vocat/internal/loghub"
+	"vocat/internal/sipgateway"
 	"vocat/internal/sso"
 	"vocat/internal/store"
 	"vocat/internal/update"
@@ -118,6 +119,7 @@ type Server struct {
 	cellularDataEventOnce     sync.Once
 	cellularDataLifecycleOnce sync.Once
 	cellularData              *cellularDataRuntime
+	sipGateway                *sipgateway.Gateway
 	callRecordMu              sync.Mutex
 	activeCallRecords         map[string]activeCallRecordInfo
 }
@@ -232,6 +234,7 @@ func New(options Options) (*Server, error) {
 		return nil, fmt.Errorf("server: clean expired SSO flows: %w", err)
 	}
 	server.cellularDataRuntime()
+	server.initSIPGateway()
 	server.loadAccessConfig(context.Background())
 	server.loadUILanguage(context.Background())
 	server.loadLoggingConfig(context.Background())

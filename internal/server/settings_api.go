@@ -108,6 +108,15 @@ func (s *Server) routeSettingsAPI(
 	case "settings/vowifi":
 		s.handleVoWiFiSettings(w, r)
 		return true
+	case "settings/sip-gateway":
+		s.handleSIPGatewaySettings(w, r)
+		return true
+	case "settings/sip-gateway/reconnect":
+		s.handleSIPGatewayReconnect(w, r)
+		return true
+	case "settings/sip-gateway/test-call":
+		s.handleSIPGatewayTestCall(w, r)
+		return true
 	case "settings/sms":
 		s.handleSMSSettings(w, r)
 		return true

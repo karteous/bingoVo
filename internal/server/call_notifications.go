@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"vocat/internal/sipgateway"
 	"vocat/internal/store"
 )
 
@@ -31,6 +32,7 @@ type IncomingCallNotification struct {
 	DeviceID    string
 	DeviceName  string
 	DeviceLabel string
+	CallID      string
 	Caller      string
 	Called      string
 	Time        time.Time
@@ -155,6 +157,21 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 		}); err == nil {
 			s.setActiveCallRecord(notification.DeviceID, rec.ID, notification.Time)
 		}
+	}
+
+	if s.sipGateway != nil {
+		env := notification.Environment
+		if env == "" {
+			env = "cellular"
+		}
+		s.sipGateway.HandleIncomingCall(sipgateway.IncomingCall{
+			DeviceID:    notification.DeviceID,
+			DeviceLabel: notification.DeviceLabel,
+			CallID:      notification.CallID,
+			Caller:      notification.Caller,
+			Called:      notification.Called,
+			Transport:   env,
+		})
 	}
 
 	destCtx := s.notificationDestinationContext(ctx)

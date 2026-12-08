@@ -1,0 +1,1826 @@
+package sipgateway
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// CallMedia is a bidirectional 8 kHz mono 16-bit PCM stream.
+type CallMedia interface {
+	ReadPCM(ctx context.Context) ([]int16, error)
+	WritePCM(samples []int16) error
+	Close() error
+}
+
+// Recorder captures mixed uplink/downlink PCM samples for call recording.
+type Recorder interface {
+	AddUplink(samples []int16)
+	AddDownlink(samples []int16)
+}
+
+// IncomingCall describes a cellular or VoWiFi incoming call.
+type IncomingCall struct {
+	DeviceID    string
+	DeviceLabel string
+	CallID      string
+	Caller      string
+	Called      string
+	Transport   string
+}
+
+// DeviceBrief describes a device available for outbound SIP dialing.
+type DeviceBrief struct {
+	ID        string
+	Name      string
+	Online    bool
+	Transport string
+}
+
+// Backend bridges SIP gateway actions to VoCat's cellular and VoWiFi subsystems.
+type Backend interface {
+	ListDevices(ctx context.Context) []DeviceBrief
+	AnswerIncoming(ctx context.Context, call IncomingCall) (resolvedCallID string, media CallMedia, err error)
+	DialOutbound(ctx context.Context, deviceID, number string) (deviceLabel, transport, callID string, media CallMedia, err error)
+	OpenCallMedia(ctx context.Context, deviceID, transport, callID string) (CallMedia, error)
+	HangupCall(ctx context.Context, deviceID, transport, callID string) error
+	SendDTMF(ctx context.Context, deviceID, transport, callID string, digit byte) error
+	IsCallAlive(ctx context.Context, deviceID, transport, callID string) (alive bool, state string)
+	StartBridgeRecord(ctx context.Context, deviceID, peerNumber, direction, transport string) (recordID int64, recorder Recorder, startedAt time.Time)
+	FinishBridgeRecord(deviceID string, recordID int64, startedAt time.Time, recorder Recorder)
+}
+
+type txKey struct {
+	callID string
+	cseq   uint32
+	method string
+}
+
+// Gateway manages a persistent SIP registration and bridges voice calls.
+type Gateway struct {
+	backend   Backend
+	logger    *slog.Logger
+	tlsConfig *tls.Config
+
+	cfgMu sync.RWMutex
+	cfg   Config
+
+	statusMu sync.RWMutex
+	status   Status
+
+	sessionMu     sync.RWMutex
+	activeSession *sipSession
+
+	callMu     sync.Mutex
+	activeCall *bridgeCall
+
+	reconfigCh  chan struct{}
+	reconnectCh chan struct{}
+}
+
+// New creates a new SIP Gateway instance.
+func New(backend Backend, logger *slog.Logger) *Gateway {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return &Gateway{
+		backend:     backend,
+		logger:      logger,
+		cfg:         DefaultConfig(),
+		status:      Status{State: "disabled"},
+		reconfigCh:  make(chan struct{}, 1),
+		reconnectCh: make(chan struct{}, 1),
+	}
+}
+
+// Status returns a snapshot of the current gateway state.
+func (g *Gateway) Status() Status {
+	g.statusMu.RLock()
+	st := g.status
+	g.statusMu.RUnlock()
+
+	g.callMu.Lock()
+	if g.activeCall != nil {
+		cp := g.activeCall.info
+		st.ActiveCall = &cp
+	}
+	g.callMu.Unlock()
+	return st
+}
+
+// ApplyConfig updates the runtime config and wakes the connection loop.
+func (g *Gateway) ApplyConfig(cfg Config) {
+	normalized, err := NormalizeAndValidate(cfg)
+	if err == nil {
+		cfg = normalized
+	}
+	g.cfgMu.Lock()
+	g.cfg = cfg
+	g.cfgMu.Unlock()
+
+	if !cfg.Enabled {
+		g.setStatus(func(s *Status) {
+			s.Enabled = false
+			s.State = "disabled"
+			s.LastError = ""
+			s.RegisteredAt = nil
+			s.LocalAddress = ""
+			s.RemoteAddress = ""
+		})
+	} else {
+		g.setStatus(func(s *Status) {
+			s.Enabled = true
+		})
+	}
+
+	g.closeActiveSession()
+	select {
+	case g.reconfigCh <- struct{}{}:
+	default:
+	}
+}
+
+// Reconnect forces the active SIP connection to reset and re-register.
+func (g *Gateway) Reconnect() {
+	g.closeActiveSession()
+	select {
+	case g.reconnectCh <- struct{}{}:
+	default:
+	}
+}
+
+func (g *Gateway) currentConfig() Config {
+	g.cfgMu.RLock()
+	defer g.cfgMu.RUnlock()
+	return g.cfg
+}
+
+func (g *Gateway) setStatus(fn func(*Status)) {
+	g.statusMu.Lock()
+	fn(&g.status)
+	g.statusMu.Unlock()
+}
+
+func (g *Gateway) currentSession() *sipSession {
+	g.sessionMu.RLock()
+	defer g.sessionMu.RUnlock()
+	return g.activeSession
+}
+
+func (g *Gateway) closeActiveSession() {
+	g.sessionMu.Lock()
+	sess := g.activeSession
+	g.activeSession = nil
+	g.sessionMu.Unlock()
+	if sess != nil {
+		sess.Close()
+	}
+}
+
+// Start runs the SIP registration and reconnect loop until ctx is canceled.
+func (g *Gateway) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	backoff := 2 * time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			g.closeActiveSession()
+			return
+		default:
+		}
+
+		cfg := g.currentConfig()
+		if !cfg.Enabled {
+			g.setStatus(func(s *Status) {
+				s.Enabled = false
+				s.State = "disabled"
+				s.LastError = ""
+				s.RegisteredAt = nil
+			})
+			select {
+			case <-ctx.Done():
+				return
+			case <-g.reconfigCh:
+				backoff = 2 * time.Second
+			case <-g.reconnectCh:
+				backoff = 2 * time.Second
+			}
+			continue
+		}
+
+		g.setStatus(func(s *Status) {
+			s.Enabled = true
+			s.State = "connecting"
+		})
+
+		// Drain any pending wakeup signals from before this session started.
+		select {
+		case <-g.reconfigCh:
+		default:
+		}
+		select {
+		case <-g.reconnectCh:
+		default:
+		}
+
+		err := g.runSession(ctx, cfg)
+		g.closeActiveSession()
+
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			g.logger.Warn("SIP gateway session ended", "error", err)
+			g.setStatus(func(s *Status) {
+				if g.currentConfig().Enabled {
+					s.State = "error"
+					s.LastError = err.Error()
+					s.RegisteredAt = nil
+				}
+			})
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-g.reconfigCh:
+			backoff = 2 * time.Second
+		case <-g.reconnectCh:
+			backoff = 2 * time.Second
+		case <-time.After(backoff):
+			if backoff < 30*time.Second {
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
+				}
+			}
+		}
+	}
+}
+
+func (g *Gateway) runSession(ctx context.Context, cfg Config) error {
+	sess, err := g.dialAndStartSession(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	g.sessionMu.Lock()
+	g.activeSession = sess
+	g.sessionMu.Unlock()
+
+	defer func() {
+		g.sessionMu.Lock()
+		if g.activeSession == sess {
+			g.activeSession = nil
+		}
+		g.sessionMu.Unlock()
+		sess.Close()
+	}()
+
+	g.setStatus(func(s *Status) {
+		s.Enabled = true
+		s.State = "connecting"
+		s.LocalAddress = sess.localAddrStr
+		s.RemoteAddress = sess.remoteAddrStr
+	})
+
+	expires, err := sess.register(ctx, cfg.RegisterExpires)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	g.setStatus(func(s *Status) {
+		s.State = "registered"
+		s.LastError = ""
+		s.RegisteredAt = &now
+	})
+	g.logger.Info("SIP gateway registered",
+		"server", cfg.Server,
+		"local", sess.localAddrStr,
+		"remote", sess.remoteAddrStr,
+		"expires", expires,
+	)
+
+	refreshInterval := time.Duration(expires*3/4) * time.Second
+	if refreshInterval < 30*time.Second {
+		refreshInterval = 30 * time.Second
+	}
+	refreshTicker := time.NewTicker(refreshInterval)
+	defer refreshTicker.Stop()
+
+	keepaliveTicker := time.NewTicker(25 * time.Second)
+	defer keepaliveTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			unregCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = sess.register(unregCtx, 0)
+			cancel()
+			return nil
+		case <-g.reconfigCh:
+			return nil
+		case <-g.reconnectCh:
+			return nil
+		case <-sess.closedCh:
+			if sess.readErr != nil {
+				return sess.readErr
+			}
+			return errors.New("SIP connection closed")
+		case <-refreshTicker.C:
+			newExp, err := sess.register(ctx, cfg.RegisterExpires)
+			if err != nil {
+				return fmt.Errorf("SIP register refresh: %w", err)
+			}
+			t := time.Now().UTC()
+			g.setStatus(func(s *Status) {
+				s.RegisteredAt = &t
+				s.LastError = ""
+			})
+			if newExp > 0 && newExp != expires {
+				expires = newExp
+				next := time.Duration(expires*3/4) * time.Second
+				if next < 30*time.Second {
+					next = 30 * time.Second
+				}
+				refreshTicker.Reset(next)
+			}
+		case <-keepaliveTicker.C:
+			if err := sess.sendKeepalive(ctx); err != nil {
+				return fmt.Errorf("SIP keepalive: %w", err)
+			}
+		}
+	}
+}
+
+// HandleIncomingCall forwards a cellular or VoWiFi incoming call to the configured SIP TargetURI.
+func (g *Gateway) HandleIncomingCall(call IncomingCall) {
+	cfg := g.currentConfig()
+	if !cfg.Enabled || !cfg.MatchesDevice(call.DeviceID) {
+		return
+	}
+	sess := g.currentSession()
+	if sess == nil || !sess.isRegistered() {
+		g.logger.Warn("SIP gateway not registered; skipping incoming call bridge", "device_id", call.DeviceID, "caller", call.Caller)
+		return
+	}
+
+	g.callMu.Lock()
+	if g.activeCall != nil {
+		g.callMu.Unlock()
+		g.logger.Warn("SIP gateway already in an active call; skipping incoming call", "device_id", call.DeviceID)
+		return
+	}
+	bc := &bridgeCall{
+		gateway: g,
+		session: sess,
+		info: ActiveCallStatus{
+			DeviceID:    call.DeviceID,
+			DeviceLabel: firstNonEmpty(call.DeviceLabel, call.DeviceID),
+			PeerNumber:  call.Caller,
+			Direction:   "inbound",
+			Transport:   call.Transport,
+			State:       "ringing",
+			StartedAt:   time.Now().UTC(),
+		},
+		incoming: call,
+		callID:   call.CallID,
+		doneCh:   make(chan struct{}),
+	}
+	g.activeCall = bc
+	g.callMu.Unlock()
+
+	go bc.runIncomingBridge()
+}
+
+// MaybeBridgeOutboundCall bridges a web-initiated outbound call when AutoBridgeOutbound is enabled.
+func (g *Gateway) MaybeBridgeOutboundCall(deviceID, deviceLabel, transport, callID, number string) {
+	cfg := g.currentConfig()
+	if !cfg.Enabled || !cfg.AutoBridgeOutbound {
+		return
+	}
+	sess := g.currentSession()
+	if sess == nil || !sess.isRegistered() {
+		return
+	}
+	g.callMu.Lock()
+	if g.activeCall != nil {
+		g.callMu.Unlock()
+		return
+	}
+	bc := &bridgeCall{
+		gateway: g,
+		session: sess,
+		info: ActiveCallStatus{
+			DeviceID:    deviceID,
+			DeviceLabel: firstNonEmpty(deviceLabel, deviceID),
+			PeerNumber:  number,
+			Direction:   "outbound",
+			Transport:   transport,
+			State:       "dialing",
+			StartedAt:   time.Now().UTC(),
+		},
+		callID: callID,
+		doneCh: make(chan struct{}),
+	}
+	g.activeCall = bc
+	g.callMu.Unlock()
+
+	go bc.runExistingOutboundBridge()
+}
+
+// TestCall initiates a test SIP INVITE to TargetURI and plays a short 440 Hz tone when answered.
+func (g *Gateway) TestCall(ctx context.Context) error {
+	cfg := g.currentConfig()
+	if !cfg.Enabled {
+		return errors.New("SIP gateway is disabled")
+	}
+	sess := g.currentSession()
+	if sess == nil || !sess.isRegistered() {
+		return errors.New("SIP gateway is not registered")
+	}
+	g.callMu.Lock()
+	if g.activeCall != nil {
+		g.callMu.Unlock()
+		return errors.New("another SIP call is currently active")
+	}
+	bc := &bridgeCall{
+		gateway: g,
+		session: sess,
+		info: ActiveCallStatus{
+			DeviceID:    "test",
+			DeviceLabel: "VoCat",
+			PeerNumber:  "Test Call",
+			Direction:   "outbound",
+			Transport:   "sip",
+			State:       "ringing",
+			StartedAt:   time.Now().UTC(),
+		},
+		isTest: true,
+		doneCh: make(chan struct{}),
+	}
+	g.activeCall = bc
+	g.callMu.Unlock()
+
+	go bc.runTestCall()
+	return nil
+}
+
+func (g *Gateway) clearActiveCall(bc *bridgeCall) {
+	g.callMu.Lock()
+	if g.activeCall == bc {
+		g.activeCall = nil
+	}
+	g.callMu.Unlock()
+}
+
+func (g *Gateway) resolveDialDevice(ctx context.Context, hint string) (string, error) {
+	if g.backend == nil {
+		return "", errors.New("backend unavailable")
+	}
+	devices := g.backend.ListDevices(ctx)
+	if len(devices) == 0 {
+		return "", errors.New("no devices available")
+	}
+	hint = strings.TrimSpace(hint)
+	if hint != "" {
+		for _, d := range devices {
+			if strings.EqualFold(d.ID, hint) || strings.EqualFold(d.Name, hint) {
+				if !d.Online {
+					return "", fmt.Errorf("device %s is offline", firstNonEmpty(d.Name, d.ID))
+				}
+				return d.ID, nil
+			}
+		}
+		return "", fmt.Errorf("device %q not found", hint)
+	}
+	cfg := g.currentConfig()
+	if cfg.DefaultDeviceID != "" {
+		for _, d := range devices {
+			if d.ID == cfg.DefaultDeviceID {
+				if !d.Online {
+					return "", fmt.Errorf("default device %s is offline", firstNonEmpty(d.Name, d.ID))
+				}
+				return d.ID, nil
+			}
+		}
+	}
+	for _, d := range devices {
+		if d.Online {
+			return d.ID, nil
+		}
+	}
+	return "", errors.New("no online device available")
+}
+
+// sipSession represents a single connected SIP transport session.
+type sipSession struct {
+	gateway       *Gateway
+	cfg           Config
+	conn          net.Conn
+	packetConn    net.PacketConn
+	isDatagram    bool
+	localIP       net.IP
+	localPort     int
+	localAddrStr  string
+	remoteAddrStr string
+	fromTag       string
+
+	writeMu sync.Mutex
+	cseqMu  sync.Mutex
+	cseq    uint32
+
+	regMu      sync.RWMutex
+	registered bool
+
+	txMu  sync.Mutex
+	txMap map[txKey]chan *sipMessage
+
+	dialogMu sync.Mutex
+	dialogs  map[string]*bridgeCall // SIP Call-ID -> bridgeCall
+
+	closedCh chan struct{}
+	close    sync.Once
+	readErr  error
+}
+
+func (g *Gateway) dialAndStartSession(ctx context.Context, cfg Config) (*sipSession, error) {
+	targets := g.resolveSIPTargets(ctx, cfg)
+	var lastErr error
+	for _, target := range targets {
+		sess, err := g.dialTarget(ctx, cfg, target)
+		if err == nil {
+			return sess, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("failed to resolve SIP server address")
+	}
+	return nil, lastErr
+}
+
+type dialTarget struct {
+	host string
+	port int
+}
+
+func (g *Gateway) resolveSIPTargets(ctx context.Context, cfg Config) []dialTarget {
+	if net.ParseIP(strings.Trim(cfg.Server, "[]")) == nil {
+		defaultPort := 5060
+		srvService := "sip"
+		srvProto := cfg.Transport
+		if cfg.Transport == "tls" {
+			defaultPort = 5061
+			srvService = "sips"
+			srvProto = "tcp"
+		}
+		if cfg.Port == defaultPort {
+			lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			_, addrs, err := net.DefaultResolver.LookupSRV(lookupCtx, srvService, srvProto, cfg.Server)
+			cancel()
+			if err == nil && len(addrs) > 0 {
+				sort.Slice(addrs, func(i, j int) bool {
+					if addrs[i].Priority != addrs[j].Priority {
+						return addrs[i].Priority < addrs[j].Priority
+					}
+					return addrs[i].Weight > addrs[j].Weight
+				})
+				out := make([]dialTarget, 0, len(addrs)+1)
+				for _, a := range addrs {
+					h := strings.TrimSuffix(a.Target, ".")
+					if h != "" && a.Port > 0 {
+						out = append(out, dialTarget{host: h, port: int(a.Port)})
+					}
+				}
+				out = append(out, dialTarget{host: cfg.Server, port: cfg.Port})
+				return out
+			}
+		}
+	}
+	return []dialTarget{{host: cfg.Server, port: cfg.Port}}
+}
+
+func (g *Gateway) dialTarget(ctx context.Context, cfg Config, target dialTarget) (*sipSession, error) {
+	networks := []string{"tcp"}
+	switch cfg.Transport {
+	case "udp":
+		switch cfg.Network {
+		case "ipv6":
+			networks = []string{"udp6"}
+		case "ipv4":
+			networks = []string{"udp4"}
+		default:
+			networks = []string{"udp6", "udp4"}
+		}
+	default:
+		switch cfg.Network {
+		case "ipv6":
+			networks = []string{"tcp6"}
+		case "ipv4":
+			networks = []string{"tcp4"}
+		default:
+			networks = []string{"tcp6", "tcp4"}
+		}
+	}
+
+	addr := formatHostPort(target.host, target.port)
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	var conn net.Conn
+	var err error
+	for _, network := range networks {
+		conn, err = dialer.DialContext(ctx, network, addr)
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("dial %s: %w", addr, err)
+	}
+
+	if cfg.Transport == "tls" {
+		tlsCfg := &tls.Config{
+			ServerName: cfg.Server,
+			MinVersion: tls.VersionTLS12,
+		}
+		if g.tlsConfig != nil {
+			tlsCfg = g.tlsConfig.Clone()
+			if tlsCfg.ServerName == "" {
+				tlsCfg.ServerName = cfg.Server
+			}
+		}
+		tlsConn := tls.Client(conn, tlsCfg)
+		hsCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		hsErr := tlsConn.HandshakeContext(hsCtx)
+		cancel()
+		if hsErr != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("TLS handshake %s: %w", addr, hsErr)
+		}
+		conn = tlsConn
+	}
+
+	localAddr := conn.LocalAddr()
+	var localIP net.IP
+	var localPort int
+	switch a := localAddr.(type) {
+	case *net.TCPAddr:
+		localIP = a.IP
+		localPort = a.Port
+	case *net.UDPAddr:
+		localIP = a.IP
+		localPort = a.Port
+	}
+
+	sess := &sipSession{
+		gateway:       g,
+		cfg:           cfg,
+		conn:          conn,
+		isDatagram:    cfg.Transport == "udp",
+		localIP:       localIP,
+		localPort:     localPort,
+		localAddrStr:  formatHostPort(localIP.String(), localPort),
+		remoteAddrStr: conn.RemoteAddr().String(),
+		fromTag:       randomHex(8),
+		cseq:          1,
+		txMap:         make(map[txKey]chan *sipMessage),
+		dialogs:       make(map[string]*bridgeCall),
+		closedCh:      make(chan struct{}),
+	}
+	go sess.readLoop()
+	return sess, nil
+}
+
+func (s *sipSession) nextCSeq() uint32 {
+	s.cseqMu.Lock()
+	defer s.cseqMu.Unlock()
+	val := s.cseq
+	s.cseq++
+	return val
+}
+
+func (s *sipSession) isRegistered() bool {
+	s.regMu.RLock()
+	defer s.regMu.RUnlock()
+	return s.registered
+}
+
+func (s *sipSession) setRegistered(v bool) {
+	s.regMu.Lock()
+	s.registered = v
+	s.regMu.Unlock()
+}
+
+func (s *sipSession) advertiseRTPAddress() net.IP {
+	if s.cfg.RTPIP != "" {
+		if ip := net.ParseIP(s.cfg.RTPIP); ip != nil {
+			return ip
+		}
+	}
+	return s.localIP
+}
+
+func (s *sipSession) localBindIP() net.IP {
+	return s.localIP
+}
+
+func (s *sipSession) transportUpper() string {
+	return strings.ToUpper(s.cfg.Transport)
+}
+
+func (s *sipSession) contactHeader() string {
+	return fmt.Sprintf("Contact: <sip:%s@%s;transport=%s>", s.cfg.Username, s.localAddrStr, s.cfg.Transport)
+}
+
+func (s *sipSession) aorURI() string {
+	return fmt.Sprintf("sip:%s@%s", s.cfg.Username, formatURIHost(s.cfg.EffectiveDomain()))
+}
+
+func (s *sipSession) writeRaw(data []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_ = s.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, err := s.conn.Write(data)
+	_ = s.conn.SetWriteDeadline(time.Time{})
+	return err
+}
+
+func (s *sipSession) Close() {
+	s.close.Do(func() {
+		close(s.closedCh)
+		if s.conn != nil {
+			_ = s.conn.Close()
+		}
+	})
+}
+
+func (s *sipSession) readLoop() {
+	defer s.Close()
+	if s.isDatagram {
+		buf := make([]byte, 65535)
+		for {
+			n, err := s.conn.Read(buf)
+			if err != nil {
+				s.readErr = err
+				return
+			}
+			msg, parseErr := parseSIPPacket(buf[:n])
+			if parseErr != nil {
+				continue
+			}
+			s.handleIncomingPacket(msg)
+		}
+	}
+
+	br := bufio.NewReaderSize(s.conn, 16*1024)
+	for {
+		msg, err := readSIPMessage(br)
+		if err != nil {
+			s.readErr = err
+			return
+		}
+		s.handleIncomingPacket(msg)
+	}
+}
+
+func (s *sipSession) handleIncomingPacket(msg *sipMessage) {
+	if msg.IsResponse {
+		cseq, method := parseCSeq(msg.value("CSeq"))
+		key := txKey{callID: msg.value("Call-ID"), cseq: cseq, method: method}
+		s.txMu.Lock()
+		ch := s.txMap[key]
+		s.txMu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- msg:
+			default:
+			}
+		}
+		return
+	}
+	go s.dispatchRequest(msg)
+}
+
+func (s *sipSession) sendKeepalive(ctx context.Context) error {
+	if !s.isDatagram {
+		return s.writeRaw([]byte("\r\n\r\n"))
+	}
+	target := "sip:" + formatURIHost(s.cfg.EffectiveDomain())
+	cseq := s.nextCSeq()
+	callID := randomHex(12) + "@" + formatURIHost(s.localIP.String())
+	branch := "z9hG4bK" + randomHex(8)
+	req := buildSIPRequest("OPTIONS", target, []string{
+		fmt.Sprintf("Via: SIP/2.0/%s %s;branch=%s;rport", s.transportUpper(), s.localAddrStr, branch),
+		"Max-Forwards: 70",
+		fmt.Sprintf("From: <%s>;tag=%s", s.aorURI(), s.fromTag),
+		fmt.Sprintf("To: <%s>", target),
+		"Call-ID: " + callID,
+		fmt.Sprintf("CSeq: %d OPTIONS", cseq),
+		"User-Agent: VoCat-SIP/1",
+	}, nil)
+	_, err := s.roundTrip(ctx, callID, cseq, "OPTIONS", req)
+	return err
+}
+
+func (s *sipSession) register(ctx context.Context, expires int) (int, error) {
+	domainURI := "sip:" + formatURIHost(s.cfg.EffectiveDomain())
+	aor := s.aorURI()
+	callID := randomHex(12) + "@" + formatURIHost(s.localIP.String())
+
+	buildReg := func(cseq uint32, authHeader string) []byte {
+		branch := "z9hG4bK" + randomHex(8)
+		headers := []string{
+			fmt.Sprintf("Via: SIP/2.0/%s %s;branch=%s;rport", s.transportUpper(), s.localAddrStr, branch),
+			"Max-Forwards: 70",
+			fmt.Sprintf("From: <%s>;tag=%s", aor, s.fromTag),
+			fmt.Sprintf("To: <%s>", aor),
+			"Call-ID: " + callID,
+			fmt.Sprintf("CSeq: %d REGISTER", cseq),
+			s.contactHeader(),
+			fmt.Sprintf("Expires: %d", expires),
+			"Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, INFO",
+			"User-Agent: VoCat-SIP/1",
+		}
+		if authHeader != "" {
+			headers = append(headers, authHeader)
+		}
+		return buildSIPRequest("REGISTER", domainURI, headers, nil)
+	}
+
+	cseq := s.nextCSeq()
+	resp, err := s.roundTrip(ctx, callID, cseq, "REGISTER", buildReg(cseq, ""))
+	if err != nil {
+		return 0, err
+	}
+	if resp.StatusCode == 401 || resp.StatusCode == 407 {
+		ch, ok := selectDigestChallenge(resp)
+		if !ok {
+			return 0, fmt.Errorf("SIP REGISTER rejected with %d (%s)", resp.StatusCode, resp.Reason)
+		}
+		cseq = s.nextCSeq()
+		authHdr := buildDigestAuthorizationHeader(ch, s.cfg.EffectiveAuthUsername(), s.cfg.Password, "REGISTER", domainURI, randomHex(8), 1)
+		resp, err = s.roundTrip(ctx, callID, cseq, "REGISTER", buildReg(cseq, authHdr))
+		if err != nil {
+			return 0, err
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, fmt.Errorf("SIP REGISTER failed: %d %s", resp.StatusCode, resp.Reason)
+	}
+	s.setRegistered(expires > 0)
+	if expStr := strings.TrimSpace(resp.value("Expires")); expStr != "" {
+		if parsed, parseErr := strconv.Atoi(expStr); parseErr == nil && parsed > 0 {
+			return parsed, nil
+		}
+	}
+	return expires, nil
+}
+
+func (s *sipSession) roundTrip(ctx context.Context, callID string, cseq uint32, method string, raw []byte) (*sipMessage, error) {
+	ch := make(chan *sipMessage, 8)
+	key := txKey{callID: callID, cseq: cseq, method: method}
+	s.txMu.Lock()
+	s.txMap[key] = ch
+	s.txMu.Unlock()
+	defer func() {
+		s.txMu.Lock()
+		delete(s.txMap, key)
+		s.txMu.Unlock()
+	}()
+
+	if err := s.writeRaw(raw); err != nil {
+		return nil, err
+	}
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.closedCh:
+			return nil, errors.New("SIP connection closed")
+		case <-timer.C:
+			return nil, fmt.Errorf("SIP %s timed out", method)
+		case resp := <-ch:
+			if resp.StatusCode < 200 {
+				continue
+			}
+			return resp, nil
+		}
+	}
+}
+
+func (s *sipSession) sendSIPMessage(targetURI, text string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	callID := randomHex(12) + "@" + formatURIHost(s.localIP.String())
+	from := fmt.Sprintf("<%s>;tag=%s", s.aorURI(), s.fromTag)
+	to := fmt.Sprintf("<%s>", targetURI)
+
+	buildMsg := func(cseq uint32, authHeader string) []byte {
+		branch := "z9hG4bK" + randomHex(8)
+		headers := []string{
+			fmt.Sprintf("Via: SIP/2.0/%s %s;branch=%s;rport", s.transportUpper(), s.localAddrStr, branch),
+			"Max-Forwards: 70",
+			"From: " + from,
+			"To: " + to,
+			"Call-ID: " + callID,
+			fmt.Sprintf("CSeq: %d MESSAGE", cseq),
+			"Content-Type: text/plain; charset=utf-8",
+			"User-Agent: VoCat-SIP/1",
+		}
+		if authHeader != "" {
+			headers = append(headers, authHeader)
+		}
+		return buildSIPRequest("MESSAGE", targetURI, headers, []byte(text))
+	}
+
+	cseq := s.nextCSeq()
+	resp, err := s.roundTrip(ctx, callID, cseq, "MESSAGE", buildMsg(cseq, ""))
+	if err != nil {
+		return
+	}
+	if resp.StatusCode == 401 || resp.StatusCode == 407 {
+		if ch, ok := selectDigestChallenge(resp); ok {
+			cseq = s.nextCSeq()
+			authHdr := buildDigestAuthorizationHeader(ch, s.cfg.EffectiveAuthUsername(), s.cfg.Password, "MESSAGE", targetURI, randomHex(8), 1)
+			_, _ = s.roundTrip(ctx, callID, cseq, "MESSAGE", buildMsg(cseq, authHdr))
+		}
+	}
+}
+
+func (s *sipSession) dispatchRequest(req *sipMessage) {
+	switch req.Method {
+	case "OPTIONS":
+		_ = s.writeRaw(buildSIPResponse(req, 200, "OK", s.fromTag, []string{
+			"Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, INFO",
+		}, nil))
+	case "MESSAGE":
+		s.handleIncomingMessage(req)
+	case "INVITE":
+		s.handleIncomingInvite(req)
+	case "ACK":
+		// Acknowledged.
+	case "BYE", "CANCEL":
+		callID := strings.TrimSpace(req.value("Call-ID"))
+		s.dialogMu.Lock()
+		bc := s.dialogs[callID]
+		s.dialogMu.Unlock()
+		if bc == nil {
+			_ = s.writeRaw(buildSIPResponse(req, 481, "Call/Transaction Does Not Exist", s.fromTag, nil, nil))
+			return
+		}
+		_ = s.writeRaw(buildSIPResponse(req, 200, "OK", s.fromTag, nil, nil))
+		if req.Method == "CANCEL" {
+			bc.onRemoteCancel()
+		} else {
+			bc.onRemoteBye()
+		}
+	case "INFO":
+		callID := strings.TrimSpace(req.value("Call-ID"))
+		s.dialogMu.Lock()
+		bc := s.dialogs[callID]
+		s.dialogMu.Unlock()
+		if bc == nil {
+			_ = s.writeRaw(buildSIPResponse(req, 481, "Call/Transaction Does Not Exist", s.fromTag, nil, nil))
+			return
+		}
+		_ = s.writeRaw(buildSIPResponse(req, 200, "OK", s.fromTag, nil, nil))
+		if digit := parseSIPInfoDTMF(req); digit != 0 {
+			bc.onSIPDTMF(digit)
+		}
+	default:
+		_ = s.writeRaw(buildSIPResponse(req, 405, "Method Not Allowed", s.fromTag, nil, nil))
+	}
+}
+
+func parseSIPInfoDTMF(req *sipMessage) byte {
+	if !strings.Contains(strings.ToLower(req.value("Content-Type")), "dtmf-relay") {
+		return 0
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(string(req.Body), "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "signal=") {
+			val := strings.TrimSpace(strings.SplitN(line, "=", 2)[1])
+			if len(val) > 0 {
+				return strings.ToUpper(val[:1])[0]
+			}
+		}
+	}
+	return 0
+}
+
+func (s *sipSession) handleIncomingMessage(req *sipMessage) {
+	from := req.value("From")
+	if !s.cfg.IsCallerAllowed(from) {
+		_ = s.writeRaw(buildSIPResponse(req, 403, "Forbidden", s.fromTag, nil, nil))
+		return
+	}
+	_ = s.writeRaw(buildSIPResponse(req, 200, "OK", s.fromTag, nil, nil))
+
+	replyTarget := canonicalAOR(from)
+	if replyTarget == "" {
+		replyTarget = s.cfg.TargetURI
+	}
+
+	body := strings.TrimSpace(string(req.Body))
+	if body == "" {
+		return
+	}
+	lower := strings.ToLower(body)
+	if lower == "list" || lower == "devices" || body == "设备" {
+		devices := s.gateway.backend.ListDevices(context.Background())
+		var lines []string
+		for _, d := range devices {
+			state := "离线"
+			if d.Online {
+				state = "在线/" + d.Transport
+			}
+			lines = append(lines, fmt.Sprintf("%s (%s) - %s", firstNonEmpty(d.Name, d.ID), d.ID, state))
+		}
+		if len(lines) == 0 {
+			lines = append(lines, "暂无可用设备")
+		}
+		go s.sendSIPMessage(replyTarget, strings.Join(lines, "\n"))
+		return
+	}
+
+	deviceHint, number, ok := parseDialCommand(body)
+	if !ok {
+		go s.sendSIPMessage(replyTarget, "格式：直接发送手机号，或“设备名 手机号”（发送“设备”查看列表）")
+		return
+	}
+
+	deviceID, err := s.gateway.resolveDialDevice(context.Background(), deviceHint)
+	if err != nil {
+		go s.sendSIPMessage(replyTarget, "无法拨号："+err.Error())
+		return
+	}
+
+	s.gateway.callMu.Lock()
+	if s.gateway.activeCall != nil {
+		s.gateway.callMu.Unlock()
+		go s.sendSIPMessage(replyTarget, "当前已有活跃通话，请挂断后再试")
+		return
+	}
+	bc := &bridgeCall{
+		gateway: gOrSession(s),
+		session: s,
+		info: ActiveCallStatus{
+			DeviceID:   deviceID,
+			PeerNumber: number,
+			Direction:  "outbound",
+			State:      "dialing",
+			StartedAt:  time.Now().UTC(),
+		},
+		doneCh: make(chan struct{}),
+	}
+	s.gateway.activeCall = bc
+	s.gateway.callMu.Unlock()
+
+	go bc.runMessageDialAndBridge(deviceID, number, replyTarget)
+}
+
+func gOrSession(s *sipSession) *Gateway {
+	return s.gateway
+}
+
+func parseDialCommand(text string) (deviceHint, number string, ok bool) {
+	fields := strings.Fields(strings.TrimSpace(text))
+	if len(fields) == 1 {
+		if validDialNumber(fields[0]) {
+			return "", fields[0], true
+		}
+		return "", "", false
+	}
+	if len(fields) >= 2 {
+		last := fields[len(fields)-1]
+		if validDialNumber(last) {
+			return strings.Join(fields[:len(fields)-1], " "), last, true
+		}
+	}
+	return "", "", false
+}
+
+func validDialNumber(v string) bool {
+	if len(v) < 2 || len(v) > 32 {
+		return false
+	}
+	for i, ch := range v {
+		if (ch >= '0' && ch <= '9') || (i == 0 && ch == '+') || ch == '*' || ch == '#' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func (s *sipSession) handleIncomingInvite(req *sipMessage) {
+	from := req.value("From")
+	if !s.cfg.IsCallerAllowed(from) {
+		_ = s.writeRaw(buildSIPResponse(req, 403, "Forbidden", s.fromTag, nil, nil))
+		return
+	}
+
+	s.gateway.callMu.Lock()
+	if s.gateway.activeCall != nil {
+		s.gateway.callMu.Unlock()
+		_ = s.writeRaw(buildSIPResponse(req, 486, "Busy Here", s.fromTag, nil, nil))
+		return
+	}
+
+	sipCallID := strings.TrimSpace(req.value("Call-ID"))
+	rtp, err := newRTPSession(s.localBindIP(), s.cfg.RTPPortMin, s.cfg.RTPPortMax)
+	if err != nil {
+		s.gateway.callMu.Unlock()
+		_ = s.writeRaw(buildSIPResponse(req, 500, "Server Internal Error", s.fromTag, nil, nil))
+		return
+	}
+	if len(req.Body) > 0 {
+		if err := rtp.configureRemote(req.Body); err != nil {
+			s.gateway.callMu.Unlock()
+			_ = rtp.Close()
+			_ = s.writeRaw(buildSIPResponse(req, 488, "Not Acceptable Here", s.fromTag, nil, nil))
+			return
+		}
+	}
+
+	localTag := randomHex(8)
+	remoteTarget := extractHeaderURI(req.value("Contact"))
+	if remoteTarget == "" {
+		remoteTarget = canonicalAOR(from)
+	}
+	routes := reverseStringSlice(req.values("Record-Route"))
+
+	bc := &bridgeCall{
+		gateway:      s.gateway,
+		session:      s,
+		rtp:          rtp,
+		sipCallID:    sipCallID,
+		localFrom:    ensureTag(req.value("To"), localTag),
+		remoteTo:     req.value("From"),
+		remoteTarget: remoteTarget,
+		routes:       routes,
+		incomingReq:  req,
+		dtmfBufCh:    make(chan byte, 32),
+		info: ActiveCallStatus{
+			Direction: "outbound",
+			State:     "dtmf_wait",
+			StartedAt: time.Now().UTC(),
+		},
+		doneCh: make(chan struct{}),
+	}
+	s.gateway.activeCall = bc
+	s.gateway.callMu.Unlock()
+
+	s.dialogMu.Lock()
+	s.dialogs[sipCallID] = bc
+	s.dialogMu.Unlock()
+
+	answer := rtp.answerSDP(s.advertiseRTPAddress())
+	resp := buildSIPResponse(req, 200, "OK", localTag, []string{
+		s.contactHeader(),
+		"Content-Type: application/sdp",
+	}, answer)
+	if err := s.writeRaw(resp); err != nil {
+		bc.cleanup()
+		return
+	}
+	rtp.SendPunch()
+	go bc.runInboundDTMFDial()
+}
+
+func ensureTag(header, tag string) string {
+	if strings.Contains(strings.ToLower(header), ";tag=") {
+		return header
+	}
+	return header + ";tag=" + tag
+}
+
+type bridgeCall struct {
+	gateway *Gateway
+	session *sipSession
+	rtp     *rtpSession
+
+	info     ActiveCallStatus
+	incoming IncomingCall
+	callID   string // cellular/VoWiFi call ID
+	isTest   bool
+
+	sipCallID    string
+	localFrom    string
+	remoteTo     string
+	remoteTarget string
+	routes       []string
+	incomingReq  *sipMessage
+
+	dtmfBufCh chan byte
+	media     CallMedia
+
+	stopOnce sync.Once
+	doneCh   chan struct{}
+}
+
+func (bc *bridgeCall) stop() {
+	bc.stopOnce.Do(func() {
+		close(bc.doneCh)
+	})
+}
+
+func (bc *bridgeCall) onRemoteCancel() {
+	bc.stop()
+}
+
+func (bc *bridgeCall) onRemoteBye() {
+	bc.stop()
+}
+
+func (bc *bridgeCall) onSIPDTMF(digit byte) {
+	if bc.dtmfBufCh != nil {
+		select {
+		case bc.dtmfBufCh <- digit:
+			return
+		default:
+		}
+	}
+	if bc.gateway.backend != nil && bc.info.DeviceID != "" && bc.info.DeviceID != "test" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = bc.gateway.backend.SendDTMF(ctx, bc.info.DeviceID, bc.info.Transport, bc.callID, digit)
+		cancel()
+	}
+}
+
+func (bc *bridgeCall) sendSIPInvite(ctx context.Context, displayName string) (answered bool, err error) {
+	s := bc.session
+	rtp, err := newRTPSession(s.localBindIP(), s.cfg.RTPPortMin, s.cfg.RTPPortMax)
+	if err != nil {
+		return false, err
+	}
+	bc.rtp = rtp
+
+	sipCallID := randomHex(14) + "@" + formatURIHost(s.localIP.String())
+	localTag := randomHex(8)
+	fromDisplay := sanitizeDisplayName(displayName)
+	fromHdr := fmt.Sprintf(`"%s" <%s>;tag=%s`, fromDisplay, s.aorURI(), localTag)
+	if fromDisplay == "" {
+		fromHdr = fmt.Sprintf("<%s>;tag=%s", s.aorURI(), localTag)
+	}
+	toHdr := fmt.Sprintf("<%s>", s.cfg.TargetURI)
+	offer := rtp.offerSDP(s.advertiseRTPAddress())
+
+	bc.sipCallID = sipCallID
+	bc.localFrom = fromHdr
+	bc.remoteTo = toHdr
+	bc.remoteTarget = s.cfg.TargetURI
+
+	s.dialogMu.Lock()
+	s.dialogs[sipCallID] = bc
+	s.dialogMu.Unlock()
+
+	buildInv := func(cseq uint32, branch, authHeader string) []byte {
+		headers := []string{
+			fmt.Sprintf("Via: SIP/2.0/%s %s;branch=%s;rport", s.transportUpper(), s.localAddrStr, branch),
+			"Max-Forwards: 70",
+			"From: " + fromHdr,
+			"To: " + toHdr,
+			"Call-ID: " + sipCallID,
+			fmt.Sprintf("CSeq: %d INVITE", cseq),
+			s.contactHeader(),
+			"Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, INFO",
+			"Content-Type: application/sdp",
+			"User-Agent: VoCat-SIP/1",
+		}
+		if authHeader != "" {
+			headers = append(headers, authHeader)
+		}
+		return buildSIPRequest("INVITE", s.cfg.TargetURI, headers, offer)
+	}
+
+	cseq := s.nextCSeq()
+	branch := "z9hG4bK" + randomHex(8)
+	resp, err := bc.waitInviteFinal(ctx, cseq, branch, buildInv(cseq, branch, ""))
+	if err != nil {
+		return false, err
+	}
+	if resp.StatusCode == 401 || resp.StatusCode == 407 {
+		ch, ok := selectDigestChallenge(resp)
+		if !ok {
+			return false, fmt.Errorf("SIP INVITE rejected: %d %s", resp.StatusCode, resp.Reason)
+		}
+		cseq = s.nextCSeq()
+		branch = "z9hG4bK" + randomHex(8)
+		authHdr := buildDigestAuthorizationHeader(ch, s.cfg.EffectiveAuthUsername(), s.cfg.Password, "INVITE", s.cfg.TargetURI, randomHex(8), 1)
+		resp, err = bc.waitInviteFinal(ctx, cseq, branch, buildInv(cseq, branch, authHdr))
+		if err != nil {
+			return false, err
+		}
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, fmt.Errorf("callee rejected/unavailable: %d %s", resp.StatusCode, resp.Reason)
+	}
+
+	if to := resp.value("To"); to != "" {
+		bc.remoteTo = to
+	}
+	if contact := extractHeaderURI(resp.value("Contact")); contact != "" {
+		bc.remoteTarget = contact
+	}
+	if rr := resp.values("Record-Route"); len(rr) > 0 {
+		bc.routes = reverseStringSlice(rr)
+	}
+
+	if len(resp.Body) > 0 {
+		if err := rtp.configureRemote(resp.Body); err != nil {
+			bc.sendDialogACK(cseq)
+			bc.sendDialogBYE()
+			return false, err
+		}
+	}
+	bc.sendDialogACK(cseq)
+	rtp.SendPunch()
+	return true, nil
+}
+
+func (bc *bridgeCall) waitInviteFinal(ctx context.Context, cseq uint32, branch string, raw []byte) (*sipMessage, error) {
+	s := bc.session
+	ch := make(chan *sipMessage, 16)
+	key := txKey{callID: bc.sipCallID, cseq: cseq, method: "INVITE"}
+	s.txMu.Lock()
+	s.txMap[key] = ch
+	s.txMu.Unlock()
+	defer func() {
+		s.txMu.Lock()
+		delete(s.txMap, key)
+		s.txMu.Unlock()
+	}()
+
+	if err := s.writeRaw(raw); err != nil {
+		return nil, err
+	}
+
+	ringTimer := time.NewTimer(60 * time.Second)
+	defer ringTimer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			bc.sendCancel(cseq, branch)
+			return nil, ctx.Err()
+		case <-bc.doneCh:
+			bc.sendCancel(cseq, branch)
+			return nil, errors.New("call canceled")
+		case <-s.closedCh:
+			return nil, errors.New("SIP connection closed")
+		case <-ringTimer.C:
+			bc.sendCancel(cseq, branch)
+			return nil, errors.New("SIP INVITE ring timeout")
+		case resp := <-ch:
+			if resp.StatusCode < 200 {
+				continue
+			}
+			if resp.StatusCode >= 300 {
+				bc.sendRejectedACK(cseq, branch, resp)
+			}
+			return resp, nil
+		}
+	}
+}
+
+func (bc *bridgeCall) sendCancel(cseq uint32, branch string) {
+	s := bc.session
+	req := buildSIPRequest("CANCEL", s.cfg.TargetURI, []string{
+		fmt.Sprintf("Via: SIP/2.0/%s %s;branch=%s;rport", s.transportUpper(), s.localAddrStr, branch),
+		"Max-Forwards: 70",
+		"From: " + bc.localFrom,
+		"To: " + bc.remoteTo,
+		"Call-ID: " + bc.sipCallID,
+		fmt.Sprintf("CSeq: %d CANCEL", cseq),
+		"User-Agent: VoCat-SIP/1",
+	}, nil)
+	_ = s.writeRaw(req)
+}
+
+func (bc *bridgeCall) sendRejectedACK(cseq uint32, branch string, resp *sipMessage) {
+	s := bc.session
+	to := resp.value("To")
+	if to == "" {
+		to = bc.remoteTo
+	}
+	req := buildSIPRequest("ACK", s.cfg.TargetURI, []string{
+		fmt.Sprintf("Via: SIP/2.0/%s %s;branch=%s;rport", s.transportUpper(), s.localAddrStr, branch),
+		"Max-Forwards: 70",
+		"From: " + bc.localFrom,
+		"To: " + to,
+		"Call-ID: " + bc.sipCallID,
+		fmt.Sprintf("CSeq: %d ACK", cseq),
+		"User-Agent: VoCat-SIP/1",
+	}, nil)
+	_ = s.writeRaw(req)
+}
+
+func (bc *bridgeCall) sendDialogACK(cseq uint32) {
+	s := bc.session
+	target := firstNonEmpty(bc.remoteTarget, s.cfg.TargetURI)
+	headers := []string{
+		fmt.Sprintf("Via: SIP/2.0/%s %s;branch=z9hG4bK%s;rport", s.transportUpper(), s.localAddrStr, randomHex(8)),
+		"Max-Forwards: 70",
+	}
+	for _, r := range bc.routes {
+		headers = append(headers, "Route: "+r)
+	}
+	headers = append(headers,
+		"From: "+bc.localFrom,
+		"To: "+bc.remoteTo,
+		"Call-ID: "+bc.sipCallID,
+		fmt.Sprintf("CSeq: %d ACK", cseq),
+		"User-Agent: VoCat-SIP/1",
+	)
+	_ = s.writeRaw(buildSIPRequest("ACK", target, headers, nil))
+}
+
+func (bc *bridgeCall) sendDialogBYE() {
+	s := bc.session
+	if s == nil || bc.sipCallID == "" {
+		return
+	}
+	target := firstNonEmpty(bc.remoteTarget, s.cfg.TargetURI)
+	cseq := s.nextCSeq()
+	headers := []string{
+		fmt.Sprintf("Via: SIP/2.0/%s %s;branch=z9hG4bK%s;rport", s.transportUpper(), s.localAddrStr, randomHex(8)),
+		"Max-Forwards: 70",
+	}
+	for _, r := range bc.routes {
+		headers = append(headers, "Route: "+r)
+	}
+	headers = append(headers,
+		"From: "+bc.localFrom,
+		"To: "+bc.remoteTo,
+		"Call-ID: "+bc.sipCallID,
+		fmt.Sprintf("CSeq: %d BYE", cseq),
+		"User-Agent: VoCat-SIP/1",
+	)
+	_ = s.writeRaw(buildSIPRequest("BYE", target, headers, nil))
+}
+
+func (bc *bridgeCall) runIncomingBridge() {
+	defer bc.cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Monitor modem/VoWiFi call while phone is ringing; cancel SIP INVITE if caller hangs up early.
+	ringWatchDone := make(chan struct{})
+	go func() {
+		defer close(ringWatchDone)
+		ticker := time.NewTicker(1500 * time.Millisecond)
+		defer ticker.Stop()
+		misses := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-bc.doneCh:
+				return
+			case <-ticker.C:
+				alive, _ := bc.gateway.backend.IsCallAlive(ctx, bc.incoming.DeviceID, bc.incoming.Transport, bc.callID)
+				if !alive {
+					misses++
+					if misses >= 2 {
+						bc.stop()
+						return
+					}
+				} else {
+					misses = 0
+				}
+			}
+		}
+	}()
+
+	display := fmt.Sprintf("[%s] %s", bc.info.DeviceLabel, bc.incoming.Caller)
+	answered, err := bc.sendSIPInvite(ctx, display)
+	cancel()
+	<-ringWatchDone
+
+	if err != nil || !answered {
+		if err != nil {
+			bc.gateway.logger.Info("SIP incoming call invite ended without answer", "device_id", bc.incoming.DeviceID, "error", err)
+		}
+		hangupCtx, hangupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = bc.gateway.backend.HangupCall(hangupCtx, bc.incoming.DeviceID, bc.incoming.Transport, bc.callID)
+		hangupCancel()
+		return
+	}
+
+	ansCtx, ansCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	resolvedID, media, err := bc.gateway.backend.AnswerIncoming(ansCtx, bc.incoming)
+	ansCancel()
+	if err != nil {
+		bc.gateway.logger.Warn("answer modem/VoWiFi call failed after SIP answer", "device_id", bc.incoming.DeviceID, "error", err)
+		bc.sendDialogBYE()
+		return
+	}
+	if resolvedID != "" {
+		bc.callID = resolvedID
+	}
+	bc.media = media
+	bc.info.State = "active"
+	bc.bridgeMediaLoop("inbound")
+}
+
+func (bc *bridgeCall) runExistingOutboundBridge() {
+	defer bc.cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	display := fmt.Sprintf("[%s] -> %s", bc.info.DeviceLabel, bc.info.PeerNumber)
+	answered, err := bc.sendSIPInvite(ctx, display)
+	if err != nil || !answered {
+		return
+	}
+	mediaCtx, mediaCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	media, err := bc.gateway.backend.OpenCallMedia(mediaCtx, bc.info.DeviceID, bc.info.Transport, bc.callID)
+	mediaCancel()
+	if err != nil {
+		bc.sendDialogBYE()
+		return
+	}
+	bc.media = media
+	bc.info.State = "active"
+	bc.bridgeMediaLoop("outbound")
+}
+
+func (bc *bridgeCall) runMessageDialAndBridge(deviceID, number, replyTarget string) {
+	defer bc.cleanup()
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	label, transport, callID, media, err := bc.gateway.backend.DialOutbound(dialCtx, deviceID, number)
+	dialCancel()
+	if err != nil {
+		bc.session.sendSIPMessage(replyTarget, "拨号失败："+err.Error())
+		return
+	}
+	bc.info.DeviceLabel = firstNonEmpty(label, deviceID)
+	bc.info.Transport = transport
+	bc.callID = callID
+	bc.media = media
+
+	invCtx, invCancel := context.WithTimeout(context.Background(), 45*time.Second)
+	answered, invErr := bc.sendSIPInvite(invCtx, fmt.Sprintf("[%s] -> %s", bc.info.DeviceLabel, number))
+	invCancel()
+	if invErr != nil || !answered {
+		hangupCtx, hangupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = bc.gateway.backend.HangupCall(hangupCtx, deviceID, transport, callID)
+		hangupCancel()
+		return
+	}
+
+	if bc.media == nil {
+		mediaCtx, mediaCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		m, mErr := bc.gateway.backend.OpenCallMedia(mediaCtx, deviceID, transport, callID)
+		mediaCancel()
+		if mErr != nil {
+			bc.sendDialogBYE()
+			return
+		}
+		bc.media = m
+	}
+
+	bc.info.State = "active"
+	bc.bridgeMediaLoop("outbound")
+}
+
+func (bc *bridgeCall) runInboundDTMFDial() {
+	defer bc.cleanup()
+
+	// Brief confirmation beep so the caller knows secondary dialing is ready.
+	_ = bc.rtp.WritePCM(GenerateTonePCM(440, 180))
+
+	var digits strings.Builder
+	timeout := time.NewTimer(30 * time.Second)
+	defer timeout.Stop()
+
+loop:
+	for {
+		select {
+		case <-bc.doneCh:
+			return
+		case <-bc.session.closedCh:
+			return
+		case <-timeout.C:
+			bc.sendDialogBYE()
+			return
+		case d := <-bc.rtp.DTMF():
+			if d == '#' {
+				break loop
+			}
+			if d == '*' && digits.Len() == 0 {
+				digits.WriteByte('+')
+			} else if d >= '0' && d <= '9' {
+				digits.WriteByte(d)
+			}
+			if !timeout.Stop() {
+				select {
+				case <-timeout.C:
+				default:
+				}
+			}
+			timeout.Reset(15 * time.Second)
+		case d := <-bc.dtmfBufCh:
+			if d == '#' {
+				break loop
+			}
+			if d == '*' && digits.Len() == 0 {
+				digits.WriteByte('+')
+			} else if d >= '0' && d <= '9' {
+				digits.WriteByte(d)
+			}
+		}
+	}
+
+	number := digits.String()
+	if !validDialNumber(number) {
+		_ = bc.rtp.WritePCM(GenerateTonePCM(300, 300))
+		bc.sendDialogBYE()
+		return
+	}
+
+	deviceID, err := bc.gateway.resolveDialDevice(context.Background(), "")
+	if err != nil {
+		_ = bc.rtp.WritePCM(GenerateTonePCM(300, 300))
+		bc.sendDialogBYE()
+		return
+	}
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	label, transport, callID, media, err := bc.gateway.backend.DialOutbound(dialCtx, deviceID, number)
+	dialCancel()
+	if err != nil {
+		_ = bc.rtp.WritePCM(GenerateTonePCM(300, 300))
+		bc.sendDialogBYE()
+		return
+	}
+
+	bc.info.DeviceID = deviceID
+	bc.info.DeviceLabel = firstNonEmpty(label, deviceID)
+	bc.info.PeerNumber = number
+	bc.info.Transport = transport
+	bc.info.State = "active"
+	bc.callID = callID
+	bc.media = media
+	_ = bc.rtp.WritePCM(GenerateTonePCM(880, 120))
+	bc.bridgeMediaLoop("outbound")
+}
+
+func (bc *bridgeCall) runTestCall() {
+	defer bc.cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	answered, err := bc.sendSIPInvite(ctx, "VoCat 测试来电")
+	if err != nil || !answered {
+		return
+	}
+	bc.info.State = "active"
+	_ = bc.rtp.WritePCM(GenerateTonePCM(440, 1200))
+
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-bc.doneCh:
+	case <-timer.C:
+		bc.sendDialogBYE()
+	}
+}
+
+func (bc *bridgeCall) bridgeMediaLoop(direction string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	recID, recorder, recStart := bc.gateway.backend.StartBridgeRecord(ctx, bc.info.DeviceID, bc.info.PeerNumber, direction, bc.info.Transport)
+	defer bc.gateway.backend.FinishBridgeRecord(bc.info.DeviceID, recID, recStart, recorder)
+
+	// Downlink: modem/VoWiFi -> SIP RTP
+	go func() {
+		defer bc.stop()
+		for {
+			samples, err := bc.media.ReadPCM(ctx)
+			if err != nil {
+				return
+			}
+			if recorder != nil {
+				recorder.AddDownlink(samples)
+			}
+			if err := bc.rtp.WritePCM(samples); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Uplink: SIP RTP -> modem/VoWiFi
+	go func() {
+		defer bc.stop()
+		for {
+			samples, err := bc.rtp.ReadPCM(ctx)
+			if err != nil {
+				return
+			}
+			if recorder != nil {
+				recorder.AddUplink(samples)
+			}
+			if err := bc.media.WritePCM(samples); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Forward RFC 4733 DTMF to modem/VoWiFi.
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-bc.doneCh:
+				return
+			case digit := <-bc.rtp.DTMF():
+				dtmfCtx, dtmfCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = bc.gateway.backend.SendDTMF(dtmfCtx, bc.info.DeviceID, bc.info.Transport, bc.callID, digit)
+				dtmfCancel()
+			}
+		}
+	}()
+
+	// Monitor call liveness so remote hangup sends SIP BYE promptly.
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		misses := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-bc.doneCh:
+				return
+			case <-ticker.C:
+				alive, _ := bc.gateway.backend.IsCallAlive(ctx, bc.info.DeviceID, bc.info.Transport, bc.callID)
+				if !alive {
+					misses++
+					if misses >= 2 {
+						bc.sendDialogBYE()
+						bc.stop()
+						return
+					}
+				} else {
+					misses = 0
+				}
+			}
+		}
+	}()
+
+	select {
+	case <-bc.doneCh:
+	case <-bc.session.closedCh:
+	}
+	cancel()
+
+	hangupCtx, hangupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = bc.gateway.backend.HangupCall(hangupCtx, bc.info.DeviceID, bc.info.Transport, bc.callID)
+	hangupCancel()
+}
+
+func (bc *bridgeCall) cleanup() {
+	bc.stop()
+	if bc.media != nil {
+		_ = bc.media.Close()
+		bc.media = nil
+	}
+	if bc.rtp != nil {
+		_ = bc.rtp.Close()
+		bc.rtp = nil
+	}
+	if bc.session != nil && bc.sipCallID != "" {
+		bc.session.dialogMu.Lock()
+		delete(bc.session.dialogs, bc.sipCallID)
+		bc.session.dialogMu.Unlock()
+	}
+	bc.gateway.clearActiveCall(bc)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}

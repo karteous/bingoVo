@@ -659,6 +659,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 			DeviceID:    call.DeviceID,
 			DeviceName:  strings.TrimSpace(deviceConfig.Name),
 			DeviceLabel: firstNonEmpty(deviceConfig.Name, deviceConfig.ID, "--"),
+			CallID:      call.CallID,
 			Caller:      call.Caller,
 			Called:      call.Called,
 			Time:        call.Timestamp,
@@ -673,6 +674,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	handler.StartTelegramBot(pollContext)
 	handler.StartSMSNotificationDispatchers(pollContext)
 	go handler.StartCellularCallMonitor(pollContext)
+	handler.StartSIPGateway(pollContext)
 	handler.StartAutomaticTasks(pollContext)
 
 	serverConfig := func(handler http.Handler) *http.Server {

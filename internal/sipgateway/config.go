@@ -1,0 +1,367 @@
+package sipgateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/mail"
+	"strings"
+	"time"
+
+	"vocat/internal/store"
+)
+
+const (
+	ConfigSettingKey   = "sip_gateway.config"
+	PasswordSettingKey = "sip_gateway.password"
+
+	DefaultServer          = "sip.linphone.org"
+	DefaultPort            = 5061
+	DefaultTransport       = "tls"
+	DefaultNetwork         = "ipv6"
+	DefaultRegisterExpires = 300
+)
+
+// Config holds the persistent SIP gateway client settings.
+// Password is stored separately with store.AppSetting.Sensitive = true
+// and is intentionally omitted from JSON serialization.
+type Config struct {
+	Enabled            bool     `json:"enabled"`
+	Server             string   `json:"server"`
+	Port               int      `json:"port"`
+	Transport          string   `json:"transport"`
+	Network            string   `json:"network"`
+	Domain             string   `json:"domain"`
+	Username           string   `json:"username"`
+	AuthUsername       string   `json:"auth_username"`
+	Password           string   `json:"-"`
+	TargetURI          string   `json:"target_uri"`
+	AllowedCallers     []string `json:"allowed_callers"`
+	DefaultDeviceID    string   `json:"default_device_id"`
+	DeviceIDs          []string `json:"device_ids"`
+	AutoBridgeOutbound bool     `json:"auto_bridge_outbound"`
+	RTPIP              string   `json:"rtp_ip"`
+	RTPPortMin         int      `json:"rtp_port_min"`
+	RTPPortMax         int      `json:"rtp_port_max"`
+	RegisterExpires    int      `json:"register_expires"`
+}
+
+// ActiveCallStatus describes the active SIP-bridged call if any.
+type ActiveCallStatus struct {
+	DeviceID    string    `json:"device_id"`
+	DeviceLabel string    `json:"device_label"`
+	PeerNumber  string    `json:"peer_number"`
+	Direction   string    `json:"direction"`
+	Transport   string    `json:"transport"`
+	State       string    `json:"state"`
+	StartedAt   time.Time `json:"started_at"`
+}
+
+// Status is a read-only runtime snapshot of the SIP gateway.
+type Status struct {
+	Enabled       bool              `json:"enabled"`
+	State         string            `json:"state"` // disabled, connecting, registered, error
+	LastError     string            `json:"last_error,omitempty"`
+	RegisteredAt  *time.Time        `json:"registered_at,omitempty"`
+	LocalAddress  string            `json:"local_address,omitempty"`
+	RemoteAddress string            `json:"remote_address,omitempty"`
+	ActiveCall    *ActiveCallStatus `json:"active_call,omitempty"`
+}
+
+// DefaultConfig returns sensible defaults tailored for IPv6 + sip.linphone.org.
+func DefaultConfig() Config {
+	return Config{
+		Enabled:         false,
+		Server:          DefaultServer,
+		Port:            DefaultPort,
+		Transport:       DefaultTransport,
+		Network:         DefaultNetwork,
+		RegisterExpires: DefaultRegisterExpires,
+		AllowedCallers:  []string{},
+		DeviceIDs:       []string{},
+	}
+}
+
+// NormalizeAndValidate normalizes fields, fills defaults, and validates constraints.
+func NormalizeAndValidate(cfg Config) (Config, error) {
+	cfg.Server = strings.TrimSpace(cfg.Server)
+	if cfg.Server == "" {
+		cfg.Server = DefaultServer
+	}
+	if strings.ContainsAny(cfg.Server, "\r\n\t /@") {
+		return cfg, errors.New("SIP server address is invalid")
+	}
+
+	cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
+	if cfg.Transport == "" {
+		cfg.Transport = DefaultTransport
+	}
+	switch cfg.Transport {
+	case "tls", "tcp", "udp":
+	default:
+		return cfg, fmt.Errorf("unsupported SIP transport %q", cfg.Transport)
+	}
+
+	if cfg.Port == 0 {
+		if cfg.Transport == "tls" {
+			cfg.Port = 5061
+		} else {
+			cfg.Port = 5060
+		}
+	}
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		return cfg, errors.New("SIP port must be between 1 and 65535")
+	}
+
+	cfg.Network = strings.ToLower(strings.TrimSpace(cfg.Network))
+	if cfg.Network == "" {
+		cfg.Network = DefaultNetwork
+	}
+	switch cfg.Network {
+	case "auto", "ipv6", "ipv4":
+	default:
+		return cfg, fmt.Errorf("unsupported IP network mode %q", cfg.Network)
+	}
+
+	cfg.Domain = strings.TrimSpace(cfg.Domain)
+	if cfg.Domain == "" {
+		cfg.Domain = cfg.Server
+	}
+	if strings.ContainsAny(cfg.Domain, "\r\n\t /@") {
+		return cfg, errors.New("SIP domain is invalid")
+	}
+
+	cfg.Username = strings.TrimSpace(cfg.Username)
+	cfg.AuthUsername = strings.TrimSpace(cfg.AuthUsername)
+	cfg.DefaultDeviceID = strings.TrimSpace(cfg.DefaultDeviceID)
+	cfg.TargetURI = normalizeSIPTarget(cfg.TargetURI, cfg.Domain)
+
+	if strings.ContainsAny(cfg.Username, "\r\n\t<>") {
+		return cfg, errors.New("SIP username contains invalid characters")
+	}
+	if strings.ContainsAny(cfg.TargetURI, "\r\n\t<>") {
+		return cfg, errors.New("target SIP URI contains invalid characters")
+	}
+
+	cfg.AllowedCallers = normalizeStringSlice(cfg.AllowedCallers, func(v string) string {
+		return normalizeSIPTarget(v, cfg.Domain)
+	})
+	cfg.DeviceIDs = normalizeStringSlice(cfg.DeviceIDs, nil)
+
+	cfg.RTPIP = strings.TrimSpace(cfg.RTPIP)
+	if cfg.RTPIP != "" && net.ParseIP(cfg.RTPIP) == nil {
+		return cfg, errors.New("custom RTP IP must be a valid IPv4 or IPv6 address")
+	}
+
+	if cfg.RTPPortMin < 0 || cfg.RTPPortMin > 65535 || cfg.RTPPortMax < 0 || cfg.RTPPortMax > 65535 {
+		return cfg, errors.New("RTP port range must be between 0 and 65535")
+	}
+	if cfg.RTPPortMin > 0 && cfg.RTPPortMax > 0 && cfg.RTPPortMin > cfg.RTPPortMax {
+		return cfg, errors.New("RTP min port must not exceed max port")
+	}
+	if (cfg.RTPPortMin > 0 && cfg.RTPPortMax == 0) || (cfg.RTPPortMin == 0 && cfg.RTPPortMax > 0) {
+		return cfg, errors.New("both RTP min and max ports must be set when specifying a range")
+	}
+
+	if cfg.RegisterExpires == 0 {
+		cfg.RegisterExpires = DefaultRegisterExpires
+	}
+	if cfg.RegisterExpires < 60 || cfg.RegisterExpires > 3600 {
+		return cfg, errors.New("register expires must be between 60 and 3600 seconds")
+	}
+
+	if cfg.Enabled {
+		if cfg.Server == "" {
+			return cfg, errors.New("SIP server is required when gateway is enabled")
+		}
+		if cfg.Username == "" {
+			return cfg, errors.New("SIP username is required when gateway is enabled")
+		}
+		if cfg.TargetURI == "" {
+			return cfg, errors.New("target SIP URI is required when gateway is enabled")
+		}
+	}
+
+	return cfg, nil
+}
+
+func normalizeStringSlice(items []string, transform func(string) string) []string {
+	if len(items) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if transform != nil {
+			v = transform(v)
+		}
+		if v == "" {
+			continue
+		}
+		if _, exists := seen[v]; exists {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func normalizeSIPTarget(raw, defaultDomain string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if addr, err := mail.ParseAddress(v); err == nil && addr.Address != "" {
+		v = addr.Address
+	}
+	v = strings.Trim(v, "<>")
+	lower := strings.ToLower(v)
+	if strings.HasPrefix(lower, "sips:") {
+		v = "sip:" + v[5:]
+	} else if !strings.HasPrefix(lower, "sip:") && !strings.HasPrefix(lower, "tel:") {
+		if strings.Contains(v, "@") {
+			v = "sip:" + v
+		} else if defaultDomain != "" {
+			v = "sip:" + v + "@" + formatURIHost(defaultDomain)
+		} else {
+			v = "sip:" + v
+		}
+	}
+	if semi := strings.IndexByte(v, ';'); semi >= 0 {
+		v = v[:semi]
+	}
+	return strings.TrimSpace(v)
+}
+
+// EffectiveAuthUsername returns AuthUsername when set, otherwise Username.
+func (c Config) EffectiveAuthUsername() string {
+	if strings.TrimSpace(c.AuthUsername) != "" {
+		return strings.TrimSpace(c.AuthUsername)
+	}
+	return strings.TrimSpace(c.Username)
+}
+
+// EffectiveDomain returns Domain when set, otherwise Server.
+func (c Config) EffectiveDomain() string {
+	if strings.TrimSpace(c.Domain) != "" {
+		return strings.TrimSpace(c.Domain)
+	}
+	return strings.TrimSpace(c.Server)
+}
+
+// MatchesDevice reports whether incoming calls from deviceID should be bridged.
+func (c Config) MatchesDevice(deviceID string) bool {
+	if len(c.DeviceIDs) == 0 {
+		return true
+	}
+	for _, id := range c.DeviceIDs {
+		if id == deviceID {
+			return true
+		}
+	}
+	return false
+}
+
+// IsCallerAllowed checks if a SIP From URI is authorized to dial out via this gateway.
+func (c Config) IsCallerAllowed(fromHeader string) bool {
+	fromAOR := canonicalAOR(fromHeader)
+	if fromAOR == "" {
+		return false
+	}
+	if len(c.AllowedCallers) == 0 {
+		targetAOR := canonicalAOR(c.TargetURI)
+		return targetAOR != "" && strings.EqualFold(fromAOR, targetAOR)
+	}
+	for _, allowed := range c.AllowedCallers {
+		if strings.EqualFold(fromAOR, canonicalAOR(allowed)) {
+			return true
+		}
+	}
+	return false
+}
+
+// LoadConfig loads SIP gateway configuration and password from store.
+func LoadConfig(ctx context.Context, database *store.Store) (Config, bool, error) {
+	cfg := DefaultConfig()
+	if database == nil {
+		return cfg, false, nil
+	}
+	setting, err := database.AppSetting(ctx, ConfigSettingKey)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return cfg, false, err
+	}
+	if err == nil && len(setting.Value) > 0 {
+		if unmarshalErr := json.Unmarshal(setting.Value, &cfg); unmarshalErr != nil {
+			return DefaultConfig(), false, unmarshalErr
+		}
+	}
+	cfg, _ = NormalizeAndValidate(cfg)
+
+	hasPassword := false
+	pwSetting, pwErr := database.AppSetting(ctx, PasswordSettingKey)
+	if pwErr != nil && !errors.Is(pwErr, store.ErrNotFound) {
+		return cfg, false, pwErr
+	}
+	if pwErr == nil && len(pwSetting.Value) > 0 {
+		var pw string
+		if json.Unmarshal(pwSetting.Value, &pw) == nil && pw != "" {
+			cfg.Password = pw
+			hasPassword = true
+		}
+	}
+	return cfg, hasPassword, nil
+}
+
+// SaveConfig validates and persists the SIP gateway configuration and optional password update.
+func SaveConfig(
+	ctx context.Context,
+	database *store.Store,
+	cfg Config,
+	newPassword *string,
+	clearPassword bool,
+) (Config, bool, error) {
+	if database == nil {
+		return cfg, false, errors.New("store is required")
+	}
+	normalized, err := NormalizeAndValidate(cfg)
+	if err != nil {
+		return cfg, false, err
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return cfg, false, err
+	}
+	if err := database.UpsertAppSetting(ctx, store.AppSetting{
+		Key:   ConfigSettingKey,
+		Value: raw,
+	}); err != nil {
+		return cfg, false, err
+	}
+
+	if clearPassword {
+		if err := database.DeleteAppSetting(ctx, PasswordSettingKey); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return cfg, false, err
+		}
+	} else if newPassword != nil && *newPassword != "" {
+		pwJSON, err := json.Marshal(*newPassword)
+		if err != nil {
+			return cfg, false, err
+		}
+		if err := database.UpsertAppSetting(ctx, store.AppSetting{
+			Key:       PasswordSettingKey,
+			Value:     pwJSON,
+			Sensitive: true,
+		}); err != nil {
+			return cfg, false, err
+		}
+	}
+
+	return LoadConfig(ctx, database)
+}

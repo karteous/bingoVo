@@ -172,6 +172,9 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 			if duration > 0 {
 				go s.hangupVoWiFiAfter(config.ID, callID, duration)
 			}
+			if s.sipGateway != nil {
+				s.sipGateway.MaybeBridgeOutboundCall(config.ID, firstNonEmpty(config.Name, config.ID), transport, callID, number)
+			}
 		}
 		var recordID int64
 		if action == "dial" || action == "answer" {
@@ -223,6 +226,9 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 	if action == "dial" {
 		if duration > 0 {
 			go s.hangupAfter(config.ID, physicalID, duration)
+		}
+		if s.sipGateway != nil {
+			s.sipGateway.MaybeBridgeOutboundCall(config.ID, firstNonEmpty(config.Name, config.ID), transport, "", number)
 		}
 	}
 	var recordID int64
