@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -1428,6 +1429,15 @@ func (bc *bridgeCall) sendSIPInviteAttempt(ctx context.Context, displayName stri
 	}
 	bc.sendDialogACK(cseq)
 	rtp.SendPunch()
+	localRTP, remoteRTP, proto, codec, srtp := rtp.endpointSummary(s.advertiseRTPAddress())
+	s.gateway.logger.Info("SIP outbound INVITE answered (200 OK)",
+		"call_id", bc.sipCallID,
+		"local_rtp", localRTP,
+		"remote_rtp", remoteRTP,
+		"proto", proto,
+		"codec", codec,
+		"srtp", srtp,
+	)
 	return true, resp.StatusCode, nil
 }
 
@@ -1788,18 +1798,35 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 	recID, recorder, recStart := bc.gateway.backend.StartBridgeRecord(ctx, bc.info.DeviceID, bc.info.PeerNumber, direction, bc.info.Transport)
 	defer bc.gateway.backend.FinishBridgeRecord(bc.info.DeviceID, recID, recStart, recorder)
 
+	var txFrames, rxFrames atomic.Int64
+	var errMu sync.Mutex
+	var downlinkErr, uplinkErr string
+	recordErr := func(target *string, err error) {
+		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
+			return
+		}
+		errMu.Lock()
+		if *target == "" {
+			*target = err.Error()
+		}
+		errMu.Unlock()
+	}
+
 	// Downlink: modem/VoWiFi -> SIP RTP
 	go func() {
 		defer bc.stop()
 		for {
 			samples, err := bc.media.ReadPCM(ctx)
 			if err != nil {
+				recordErr(&downlinkErr, err)
 				return
 			}
+			txFrames.Add(1)
 			if recorder != nil {
 				recorder.AddDownlink(samples)
 			}
 			if err := bc.rtp.WritePCM(samples); err != nil {
+				recordErr(&downlinkErr, err)
 				return
 			}
 		}
@@ -1811,12 +1838,15 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 		for {
 			samples, err := bc.rtp.ReadPCM(ctx)
 			if err != nil {
+				recordErr(&uplinkErr, err)
 				return
 			}
+			rxFrames.Add(1)
 			if recorder != nil {
 				recorder.AddUplink(samples)
 			}
 			if err := bc.media.WritePCM(samples); err != nil {
+				recordErr(&uplinkErr, err)
 				return
 			}
 		}
@@ -1870,6 +1900,18 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 	case <-bc.session.closedCh:
 	}
 	cancel()
+
+	errMu.Lock()
+	dlErr, ulErr := downlinkErr, uplinkErr
+	errMu.Unlock()
+	bc.gateway.logger.Info("SIP bridge media ended",
+		"call_id", bc.sipCallID,
+		"direction", direction,
+		"tx_frames", txFrames.Load(),
+		"rx_frames", rxFrames.Load(),
+		"downlink_err", dlErr,
+		"uplink_err", ulErr,
+	)
 
 	hangupCtx, hangupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = bc.gateway.backend.HangupCall(hangupCtx, bc.info.DeviceID, bc.info.Transport, bc.callID)

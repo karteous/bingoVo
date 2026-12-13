@@ -274,6 +274,23 @@ func (s *rtpSession) answerSummary(advertiseIP net.IP) (offerFamily, offerProto 
 	return offerFamily, offerProto, offerMedias, answerFamily, answerProto, codec, srtp
 }
 
+func (s *rtpSession) endpointSummary(advertiseIP net.IP) (localAddr, remoteAddr, proto, codec string, srtp bool) {
+	s.mu.RLock()
+	if s.remote != nil {
+		remoteAddr = s.remote.String()
+	}
+	proto = s.mediaProto
+	codec = s.codec
+	srtp = s.txSRTP != nil
+	s.mu.RUnlock()
+	if proto == "" {
+		proto = "RTP/AVP"
+	}
+	_, ipStr := s.resolveSDPAddress(advertiseIP)
+	localAddr = net.JoinHostPort(ipStr, strconv.Itoa(s.LocalPort()))
+	return localAddr, remoteAddr, proto, codec, srtp
+}
+
 func (s *rtpSession) configureRemote(sdp []byte) error {
 	parsed, err := parseAudioSDP(sdp)
 	if err != nil {

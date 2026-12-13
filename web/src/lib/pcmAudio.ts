@@ -78,23 +78,33 @@ export class PcmCallAudioBridge {
       throw new Error("当前浏览器环境不支持麦克风采集（外网请确保使用 HTTPS 访问）");
     }
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-      video: false,
-    });
+    // Create and unlock AudioContext inside the user-gesture turn before awaiting getUserMedia.
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    void ctx.resume().catch(() => {});
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+    } catch (err) {
+      void ctx.close().catch(() => {});
+      throw err;
+    }
     if (this.closed) {
       stream.getTracks().forEach((t) => t.stop());
+      void ctx.close().catch(() => {});
       return;
     }
     this.micStream = stream;
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = new AudioCtx();
     if (ctx.state === "suspended") {
       await ctx.resume();
     }

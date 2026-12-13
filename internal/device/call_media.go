@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,11 +68,18 @@ func (manager *Manager) OpenCellularCallMedia(ctx context.Context, id string) (C
 	prev := activeCallMedia[id]
 	activeCallMediaMu.Unlock()
 	if prev != nil {
-		_ = prev.Close()
+		_ = prev.closePortOnly()
 	}
 
-	if _, err := manager.ExecuteAT(ctx, id, "AT+QPCMV=1,0"); err != nil {
-		return nil, fmt.Errorf("enable USB NMEA PCM audio (AT+QPCMV=1,0): %w", err)
+	qpcMVEnabled := false
+	if resp, qErr := manager.ExecuteAT(ctx, id, "AT+QPCMV?"); qErr == nil &&
+		strings.Contains(strings.ToUpper(resp.Text()), "+QPCMV: 1,0") {
+		qpcMVEnabled = true
+	}
+	if !qpcMVEnabled {
+		if _, err := manager.ExecuteAT(ctx, id, "AT+QPCMV=1,0"); err != nil {
+			return nil, fmt.Errorf("enable USB NMEA PCM audio (AT+QPCMV=1,0): %w", err)
+		}
 	}
 
 	port, err := serial.Open(nmeaPath, &serial.Mode{
@@ -179,6 +187,20 @@ func (m *cellularCallMedia) WritePCM(samples []int16) error {
 		}
 	}
 	return nil
+}
+
+func (m *cellularCallMedia) closePortOnly() error {
+	var closeErr error
+	m.closeOnce.Do(func() {
+		close(m.closedCh)
+		if m.port != nil {
+			closeErr = m.port.Close()
+		}
+		if m.onClose != nil {
+			m.onClose()
+		}
+	})
+	return closeErr
 }
 
 func (m *cellularCallMedia) Close() error {

@@ -58,6 +58,12 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 		}
 		media = vowifiMedia
 	} else {
+		if s.sipGateway != nil {
+			if st := s.sipGateway.Status(); st.ActiveCall != nil && st.ActiveCall.DeviceID == config.ID && st.ActiveCall.State == "active" {
+				writeError(w, http.StatusConflict, "call_media_in_use_by_sip", "当前通话音频已由 SIP 网关接管")
+				return true
+			}
+		}
 		_, physicalID, present := s.physicalForConfig(config)
 		if !present {
 			writeError(w, http.StatusNotFound, "device_not_found", "physical device is not connected")
