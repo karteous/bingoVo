@@ -40,7 +40,7 @@ const CATEGORY_OPTIONS: { value: Category; label: string }[] = [
   { value: "sms", label: "短信" },
   { value: "call", label: "通话" },
   { value: "operation", label: "用户操作" },
-  { value: "system", label: "系统错误" },
+  { value: "system", label: "系统" },
 ];
 
 function levelColor(level: string): string {
@@ -382,7 +382,7 @@ export default function LogsPage() {
                   <span className="text-gray-500">[{displayTime(entry.time)}]</span>
                   <span className={cx("font-bold", levelColor(entry.level))}>{entry.level.toUpperCase()}</span>
                   <span className={cx("rounded px-1.5 py-0.5 text-[11px]", categoryColor(entryCategory))}>
-                    {t(CATEGORY_OPTIONS.find((item) => item.value === entryCategory)?.label ?? "系统错误")}
+                    {t(CATEGORY_OPTIONS.find((item) => item.value === entryCategory)?.label ?? "系统")}
                   </span>
                   {entry.caller ? <span className="max-w-48 truncate text-indigo-400" title={entry.caller}>{entry.caller}</span> : null}
                   <span className="break-words text-gray-100">{entry.message}</span>

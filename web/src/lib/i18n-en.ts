@@ -713,7 +713,7 @@ export const EN_DICT: Record<string, string> = {
   驻网: "Network Registration",
   通话: "Calls",
   用户操作: "User Operations",
-  系统错误: "System",
+  系统: "System",
   "最多 10000 条": "Up to 10,000",
   类型保留: "Retention Level",
   "DEBUG 及以上": "DEBUG and above",

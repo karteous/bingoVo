@@ -1036,8 +1036,8 @@ func (s *sipSession) handleIncomingMessage(req *sipMessage) {
 		replyTarget = s.cfg.TargetURI
 	}
 
-	body := strings.TrimSpace(string(req.Body))
-	if body == "" {
+	body, ok := extractSIPMessageText(req.value("Content-Type"), req.Body)
+	if !ok || body == "" {
 		return
 	}
 	lower := strings.ToLower(body)
@@ -1096,6 +1096,41 @@ func (s *sipSession) handleIncomingMessage(req *sipMessage) {
 
 func gOrSession(s *sipSession) *Gateway {
 	return s.gateway
+}
+
+func extractSIPMessageText(contentType string, rawBody []byte) (string, bool) {
+	mimeType := normalizeMIME(contentType)
+	body := string(rawBody)
+
+	if mimeType == "message/cpim" {
+		normalized := strings.ReplaceAll(body, "\r\n", "\n")
+		_, inner, ok := strings.Cut(normalized, "\n\n")
+		if !ok {
+			return "", false
+		}
+		innerHeaders, innerBody, ok := strings.Cut(inner, "\n\n")
+		if !ok {
+			return "", false
+		}
+		mimeType = ""
+		for _, line := range strings.Split(innerHeaders, "\n") {
+			if len(line) >= len("content-type:") && strings.EqualFold(line[:len("content-type:")], "content-type:") {
+				mimeType = normalizeMIME(line[len("content-type:"):])
+				break
+			}
+		}
+		body = innerBody
+	}
+
+	if mimeType != "" && mimeType != "text/plain" {
+		return "", false
+	}
+	return strings.TrimSpace(body), true
+}
+
+func normalizeMIME(contentType string) string {
+	mainType, _, _ := strings.Cut(contentType, ";")
+	return strings.ToLower(strings.TrimSpace(mainType))
 }
 
 func parseDialCommand(text string) (deviceHint, number string, ok bool) {

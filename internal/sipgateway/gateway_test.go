@@ -734,3 +734,80 @@ func TestGatewayInboundSRTPInviteAndFallback488(t *testing.T) {
 		t.Fatalf("expected ACK for 200 OK, got %+v err=%v", ack2, err)
 	}
 }
+
+func TestExtractSIPMessageText(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		wantText    string
+		wantOK      bool
+	}{
+		{
+			name:        "plain text",
+			contentType: "text/plain; charset=utf-8",
+			body:        "  10086 \r\n",
+			wantText:    "10086",
+			wantOK:      true,
+		},
+		{
+			name:        "empty content type",
+			contentType: "",
+			body:        "设备",
+			wantText:    "设备",
+			wantOK:      true,
+		},
+		{
+			name:        "cpim plain text",
+			contentType: "message/cpim",
+			body: "From: <sip:hausng@sip.linphone.org>\r\n" +
+				"To: <sip:bingovo@sip.linphone.org>\r\n" +
+				"NS: imdn <urn:ietf:params:imdn>\r\n" +
+				"\r\n" +
+				"Content-Type: text/plain; charset=utf-8\r\n" +
+				"Content-Length: 5\r\n" +
+				"\r\n" +
+				"10086",
+			wantText: "10086",
+			wantOK:   true,
+		},
+		{
+			name:        "cpim imdn delivery receipt",
+			contentType: "message/cpim",
+			body: "From: <sip:hausng@sip.linphone.org>\r\n" +
+				"To: <sip:bingovo@sip.linphone.org>\r\n" +
+				"\r\n" +
+				"Content-Type: message/imdn+xml\r\n" +
+				"\r\n" +
+				`<imdn xmlns="urn:ietf:params:xml:ns:imdn"><message-id>123</message-id><delivery-notification><status><delivered/></status></delivery-notification></imdn>`,
+			wantOK: false,
+		},
+		{
+			name:        "direct imdn and iscomposing",
+			contentType: "message/imdn+xml",
+			body:        "<imdn/>",
+			wantOK:      false,
+		},
+		{
+			name:        "direct iscomposing",
+			contentType: "application/im-iscomposing+xml",
+			body:        "<isComposing/>",
+			wantOK:      false,
+		},
+		{
+			name:        "malformed cpim missing blank line",
+			contentType: "message/cpim",
+			body:        "From: <sip:a@b>\r\nTo: <sip:c@d>\r\n10086",
+			wantOK:      false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := extractSIPMessageText(tc.contentType, []byte(tc.body))
+			if ok != tc.wantOK || got != tc.wantText {
+				t.Fatalf("extractSIPMessageText(%q) = (%q, %v), want (%q, %v)", tc.contentType, got, ok, tc.wantText, tc.wantOK)
+			}
+		})
+	}
+}
