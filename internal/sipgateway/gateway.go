@@ -1232,7 +1232,8 @@ func (s *sipSession) handleIncomingInvite(req *sipMessage) {
 	s.dialogs[sipCallID] = bc
 	s.dialogMu.Unlock()
 
-	answer := rtp.answerSDP(s.advertiseRTPAddress())
+	advertiseIP := s.advertiseRTPAddress()
+	answer := rtp.answerSDP(advertiseIP)
 	resp := buildSIPResponse(req, 200, "OK", localTag, []string{
 		s.contactHeader(),
 		"Content-Type: application/sdp",
@@ -1241,6 +1242,17 @@ func (s *sipSession) handleIncomingInvite(req *sipMessage) {
 		bc.cleanup()
 		return
 	}
+	offerFamily, offerProto, offerMedias, answerFamily, answerProto, codec, srtp := rtp.answerSummary(advertiseIP)
+	s.gateway.logger.Info("SIP incoming INVITE answered (200 OK)",
+		"call_id", sipCallID,
+		"offer_ip_family", offerFamily,
+		"offer_proto", offerProto,
+		"offer_medias", offerMedias,
+		"answer_ip_family", answerFamily,
+		"answer_proto", answerProto,
+		"codec", codec,
+		"srtp", srtp,
+	)
 	rtp.SendPunch()
 	go bc.runInboundDTMFDial()
 }

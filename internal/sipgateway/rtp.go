@@ -20,19 +20,28 @@ const (
 	rtpPacketSamples = 160 // 20 ms @ 8 kHz
 )
 
+type sdpMediaLine struct {
+	Media           string
+	Proto           string
+	Formats         []string
+	IsSelectedAudio bool
+}
+
 type rtpSession struct {
 	conn *net.UDPConn
 
-	mu          sync.RWMutex
-	remote      *net.UDPAddr
-	codec       string
-	payloadType byte
-	dtmfPT      byte
-	mediaProto  string
-	localOffers []sdpCrypto
-	txCrypto    *sdpCrypto
-	txSRTP      *srtpContext
-	rxSRTP      *srtpContext
+	mu            sync.RWMutex
+	remote        *net.UDPAddr
+	codec         string
+	payloadType   byte
+	dtmfPT        byte
+	mediaProto    string
+	offerIPFamily string
+	offerMedias   []sdpMediaLine
+	localOffers   []sdpCrypto
+	txCrypto      *sdpCrypto
+	txSRTP        *srtpContext
+	rxSRTP        *srtpContext
 
 	writeMu   sync.Mutex
 	pending   []int16
@@ -163,6 +172,7 @@ func (s *rtpSession) answerSDP(advertiseIP net.IP) []byte {
 	s.mu.RLock()
 	codec, pt, dtmfPT := s.codec, s.payloadType, s.dtmfPT
 	proto, txCrypto := s.mediaProto, s.txCrypto
+	offerMedias := append([]sdpMediaLine(nil), s.offerMedias...)
 	s.mu.RUnlock()
 	if codec == "" {
 		return s.offerSDP(advertiseIP)
@@ -182,13 +192,14 @@ func (s *rtpSession) answerSDP(advertiseIP net.IP) []byte {
 	if txCrypto != nil {
 		attrs = append(attrs, txCrypto.AttributeLine())
 	}
-	return s.buildSDP(advertiseIP, proto, formats, attrs)
+	return s.buildAnswerSDP(advertiseIP, proto, formats, attrs, offerMedias)
 }
 
 func (s *rtpSession) buildSDP(advertiseIP net.IP, proto, formats string, attrs []string) []byte {
-	if proto == "" {
-		proto = "RTP/AVP"
-	}
+	return s.buildAnswerSDP(advertiseIP, proto, formats, attrs, nil)
+}
+
+func (s *rtpSession) resolveSDPAddress(advertiseIP net.IP) (family, ipStr string) {
 	ip := advertiseIP
 	if ip == nil || ip.IsUnspecified() {
 		if addr, ok := s.conn.LocalAddr().(*net.UDPAddr); ok {
@@ -198,13 +209,17 @@ func (s *rtpSession) buildSDP(advertiseIP net.IP, proto, formats string, attrs [
 	if ip == nil || ip.IsUnspecified() {
 		ip = net.IPv4zero
 	}
-	family := "IP4"
-	ipStr := ip.String()
 	if ip.To4() == nil {
-		family = "IP6"
-	} else {
-		ipStr = ip.To4().String()
+		return "IP6", ip.String()
 	}
+	return "IP4", ip.To4().String()
+}
+
+func (s *rtpSession) buildAnswerSDP(advertiseIP net.IP, proto, formats string, attrs []string, offerMedias []sdpMediaLine) []byte {
+	if proto == "" {
+		proto = "RTP/AVP"
+	}
+	family, ipStr := s.resolveSDPAddress(advertiseIP)
 	port := s.LocalPort()
 	sid := time.Now().UnixNano()
 	lines := []string{
@@ -213,11 +228,50 @@ func (s *rtpSession) buildSDP(advertiseIP net.IP, proto, formats string, attrs [
 		"s=VoCat",
 		fmt.Sprintf("c=IN %s %s", family, ipStr),
 		"t=0 0",
-		fmt.Sprintf("m=audio %d %s %s", port, proto, formats),
 	}
-	lines = append(lines, attrs...)
-	lines = append(lines, "a=ptime:20", "a=sendrecv", "")
+	if len(offerMedias) <= 1 {
+		lines = append(lines, fmt.Sprintf("m=audio %d %s %s", port, proto, formats))
+		lines = append(lines, attrs...)
+		lines = append(lines, "a=ptime:20", "a=sendrecv")
+	} else {
+		for _, m := range offerMedias {
+			if m.IsSelectedAudio {
+				lines = append(lines, fmt.Sprintf("m=audio %d %s %s", port, proto, formats))
+				lines = append(lines, attrs...)
+				lines = append(lines, "a=ptime:20", "a=sendrecv")
+			} else {
+				firstFmt := "0"
+				if len(m.Formats) > 0 && m.Formats[0] != "" {
+					firstFmt = m.Formats[0]
+				}
+				lines = append(lines, fmt.Sprintf("m=%s 0 %s %s", m.Media, m.Proto, firstFmt))
+			}
+		}
+	}
+	lines = append(lines, "")
 	return []byte(strings.Join(lines, "\r\n"))
+}
+
+func (s *rtpSession) answerSummary(advertiseIP net.IP) (offerFamily, offerProto string, offerMedias []string, answerFamily, answerProto, codec string, srtp bool) {
+	s.mu.RLock()
+	offerFamily = s.offerIPFamily
+	answerProto = s.mediaProto
+	codec = s.codec
+	srtp = s.txSRTP != nil
+	medias := append([]sdpMediaLine(nil), s.offerMedias...)
+	s.mu.RUnlock()
+
+	if answerProto == "" {
+		answerProto = "RTP/AVP"
+	}
+	for _, m := range medias {
+		offerMedias = append(offerMedias, m.Media)
+		if m.IsSelectedAudio && offerProto == "" {
+			offerProto = m.Proto
+		}
+	}
+	answerFamily, _ = s.resolveSDPAddress(advertiseIP)
+	return offerFamily, offerProto, offerMedias, answerFamily, answerProto, codec, srtp
 }
 
 func (s *rtpSession) configureRemote(sdp []byte) error {
@@ -330,6 +384,12 @@ func (s *rtpSession) configureRemote(sdp []byte) error {
 		s.dtmfPT = dtmfPT
 	}
 	s.mediaProto = parsed.Proto
+	if parsed.IP.To4() != nil {
+		s.offerIPFamily = "IP4"
+	} else {
+		s.offerIPFamily = "IP6"
+	}
+	s.offerMedias = append([]sdpMediaLine(nil), parsed.Medias...)
 	s.rxSRTP = rxSRTP
 	s.txSRTP = txSRTP
 	s.txCrypto = txCrypto
@@ -344,6 +404,7 @@ type parsedAudioSDP struct {
 	Formats  []string
 	Mappings map[int]string
 	Cryptos  []sdpCrypto
+	Medias   []sdpMediaLine
 }
 
 func parseAudioSDP(body []byte) (parsedAudioSDP, error) {
@@ -353,8 +414,10 @@ func parseAudioSDP(body []byte) (parsedAudioSDP, error) {
 	var unsupportedProto string
 	var formats []string
 	var cryptos []sdpCrypto
+	var medias []sdpMediaLine
 	mappings := make(map[int]string)
 	inAudio := false
+	audioSelected := false
 
 	for _, raw := range strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(raw)
@@ -362,17 +425,28 @@ func parseAudioSDP(body []byte) (parsedAudioSDP, error) {
 		case strings.HasPrefix(line, "m="):
 			fields := strings.Fields(strings.TrimPrefix(line, "m="))
 			inAudio = false
-			if len(fields) >= 4 && strings.EqualFold(fields[0], "audio") {
-				candProto := strings.ToUpper(fields[2])
-				switch candProto {
-				case "RTP/AVP", "RTP/AVPF", "RTP/SAVP", "RTP/SAVPF":
-					inAudio = true
-					proto = candProto
-					port, _ = strconv.Atoi(strings.Split(fields[1], "/")[0])
-					formats = append([]string(nil), fields[3:]...)
-				default:
-					unsupportedProto = candProto
+			if len(fields) >= 4 {
+				ml := sdpMediaLine{
+					Media:   strings.ToLower(fields[0]),
+					Proto:   fields[2],
+					Formats: append([]string(nil), fields[3:]...),
 				}
+				candPort, _ := strconv.Atoi(strings.Split(fields[1], "/")[0])
+				candProto := strings.ToUpper(fields[2])
+				if !audioSelected && ml.Media == "audio" && candPort > 0 {
+					switch candProto {
+					case "RTP/AVP", "RTP/AVPF", "RTP/SAVP", "RTP/SAVPF":
+						inAudio = true
+						audioSelected = true
+						ml.IsSelectedAudio = true
+						proto = candProto
+						port = candPort
+						formats = append([]string(nil), fields[3:]...)
+					default:
+						unsupportedProto = candProto
+					}
+				}
+				medias = append(medias, ml)
 			}
 		case strings.HasPrefix(line, "c="):
 			fields := strings.Fields(strings.TrimPrefix(line, "c="))
@@ -413,6 +487,7 @@ func parseAudioSDP(body []byte) (parsedAudioSDP, error) {
 		Formats:  formats,
 		Mappings: mappings,
 		Cryptos:  cryptos,
+		Medias:   medias,
 	}, nil
 }
 

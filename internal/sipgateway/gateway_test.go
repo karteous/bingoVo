@@ -811,3 +811,48 @@ func TestExtractSIPMessageText(t *testing.T) {
 		})
 	}
 }
+
+func TestAnswerSDPRejectsExtraMediaLines(t *testing.T) {
+	ip := net.ParseIP("127.0.0.1")
+	s, err := newRTPSession(ip, 0, 0)
+	if err != nil {
+		t.Fatalf("newRTPSession: %v", err)
+	}
+	defer s.Close()
+
+	offer := strings.Join([]string{
+		"v=0",
+		"o=yak 1 1 IN IP4 127.0.0.1",
+		"s=yak",
+		"c=IN IP4 127.0.0.1",
+		"t=0 0",
+		"m=audio 40000 RTP/AVP 8 0 101",
+		"a=rtpmap:8 PCMA/8000",
+		"a=rtpmap:0 PCMU/8000",
+		"a=rtpmap:101 telephone-event/8000",
+		"m=video 50002 RTP/AVP 96",
+		"a=rtpmap:96 H264/90000",
+		"",
+	}, "\r\n")
+
+	if err := s.configureRemote([]byte(offer)); err != nil {
+		t.Fatalf("configureRemote: %v", err)
+	}
+	answer := string(s.answerSDP(ip))
+	var mLines []string
+	for _, line := range strings.Split(strings.ReplaceAll(answer, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(line, "m=") {
+			mLines = append(mLines, line)
+		}
+	}
+	if len(mLines) != 2 {
+		t.Fatalf("expected 2 m= lines in answer, got %d:\n%s", len(mLines), answer)
+	}
+	wantAudio := fmt.Sprintf("m=audio %d RTP/AVP 8 101", s.LocalPort())
+	if mLines[0] != wantAudio {
+		t.Fatalf("first m= line = %q, want %q", mLines[0], wantAudio)
+	}
+	if mLines[1] != "m=video 0 RTP/AVP 96" {
+		t.Fatalf("second m= line = %q, want %q", mLines[1], "m=video 0 RTP/AVP 96")
+	}
+}
