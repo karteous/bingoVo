@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -52,6 +53,10 @@ type rtpSession struct {
 	dtmfMu       sync.Mutex
 	lastDTMFTS   uint32
 	lastDTMFDone bool
+
+	rawRxPackets      atomic.Int64
+	srtpFailPackets   atomic.Int64
+	ptMismatchPackets atomic.Int64
 
 	downlink chan []int16
 	dtmfCh   chan byte
@@ -593,6 +598,7 @@ func (s *rtpSession) receiveLoop() {
 		if n < 12 || buf[0]>>6 != 2 {
 			continue
 		}
+		s.rawRxPackets.Add(1)
 
 		s.mu.Lock()
 		remote := s.remote
@@ -614,6 +620,7 @@ func (s *rtpSession) receiveLoop() {
 		if rxSRTP != nil {
 			plain, unprotectErr := rxSRTP.Unprotect(rawPkt)
 			if unprotectErr != nil {
+				s.srtpFailPackets.Add(1)
 				continue
 			}
 			rawPkt = plain
@@ -640,6 +647,7 @@ func (s *rtpSession) receiveLoop() {
 			continue
 		}
 		if pt != expectedPT {
+			s.ptMismatchPackets.Add(1)
 			continue
 		}
 
@@ -709,6 +717,13 @@ func rfc4733EventToDigit(event byte) byte {
 	default:
 		return 0
 	}
+}
+
+func (s *rtpSession) rxDiagnostics() (rawPkts, srtpFail, ptMismatch int64) {
+	if s == nil {
+		return 0, 0, 0
+	}
+	return s.rawRxPackets.Load(), s.srtpFailPackets.Load(), s.ptMismatchPackets.Load()
 }
 
 func (s *rtpSession) Close() error {
@@ -802,7 +817,7 @@ func linearToALaw(sample int16) byte {
 		return byte((pcm >> 4) ^ mask)
 	}
 	seg := 1
-	for val := pcm >> 8; val > 0 && seg < 7; val >>= 1 {
+	for val := pcm >> 9; val > 0 && seg < 7; val >>= 1 {
 		seg++
 	}
 	mantissa := (pcm >> (seg + 3)) & 0x0f

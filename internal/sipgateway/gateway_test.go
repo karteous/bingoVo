@@ -856,3 +856,53 @@ func TestAnswerSDPRejectsExtraMediaLines(t *testing.T) {
 		t.Fatalf("second m= line = %q, want %q", mLines[1], "m=video 0 RTP/AVP 96")
 	}
 }
+
+func TestALawRoundTripAccuracy(t *testing.T) {
+	samples := []int16{0, 100, -100, 256, -256, 512, -512, 1024, -1024, 4096, -4096, 16384, -16384, 30000, -30000}
+	for _, v := range samples {
+		decoded := aLawToLinear(linearToALaw(v))
+		if v > 0 && decoded <= 0 {
+			t.Fatalf("aLaw round-trip sign mismatch for %d: got %d", v, decoded)
+		}
+		if v < 0 && decoded >= 0 {
+			t.Fatalf("aLaw round-trip sign mismatch for %d: got %d", v, decoded)
+		}
+		diff := int(decoded) - int(v)
+		if diff < 0 {
+			diff = -diff
+		}
+		absV := int(v)
+		if absV < 0 {
+			absV = -absV
+		}
+		maxErr := absV/16 + 16
+		if maxErr < 16 {
+			maxErr = 16
+		}
+		if diff > maxErr {
+			t.Fatalf("aLaw round-trip error too large for %d: decoded=%d diff=%d maxErr=%d", v, decoded, diff, maxErr)
+		}
+	}
+}
+
+func TestFakeIPBenchDetectionAndBindIP(t *testing.T) {
+	cases := []struct {
+		ip   string
+		want bool
+	}{
+		{"198.18.0.1", true},
+		{"198.19.255.254", true},
+		{"192.168.1.10", false},
+		{"176.31.149.179", false},
+		{"::1", false},
+	}
+	for _, tc := range cases {
+		if got := isFakeIPBenchRange(net.ParseIP(tc.ip)); got != tc.want {
+			t.Fatalf("isFakeIPBenchRange(%s) = %v, want %v", tc.ip, got, tc.want)
+		}
+	}
+	sess := &sipSession{localIP: net.ParseIP("198.18.0.1")}
+	if got := sess.localBindIP(); !got.Equal(net.IPv4zero) {
+		t.Fatalf("localBindIP() for Fake-IP = %v, want 0.0.0.0", got)
+	}
+}

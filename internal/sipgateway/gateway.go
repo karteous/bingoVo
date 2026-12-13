@@ -312,6 +312,13 @@ func (g *Gateway) runSession(ctx context.Context, cfg Config) error {
 		"remote", sess.remoteAddrStr,
 		"expires", expires,
 	)
+	remoteHost, _, _ := net.SplitHostPort(sess.remoteAddrStr)
+	if isFakeIPBenchRange(sess.localIP) || isFakeIPBenchRange(net.ParseIP(remoteHost)) {
+		g.logger.Warn("SIP gateway connected via Fake-IP/TUN (198.18.0.0/15); bypass SIP server to DIRECT/fake-ip-filter or UDP RTP audio may be dropped",
+			"local", sess.localAddrStr,
+			"remote", sess.remoteAddrStr,
+		)
+	}
 
 	refreshInterval := time.Duration(expires*3/4) * time.Second
 	if refreshInterval < 30*time.Second {
@@ -723,16 +730,51 @@ func (s *sipSession) setRegistered(v bool) {
 	s.regMu.Unlock()
 }
 
+func isFakeIPBenchRange(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)
+}
+
+func detectNonFakeIPv4() net.IP {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok || ipNet.IP == nil {
+			continue
+		}
+		ip4 := ipNet.IP.To4()
+		if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || isFakeIPBenchRange(ip4) {
+			continue
+		}
+		return ip4
+	}
+	return nil
+}
+
 func (s *sipSession) advertiseRTPAddress() net.IP {
 	if s.cfg.RTPIP != "" {
 		if ip := net.ParseIP(s.cfg.RTPIP); ip != nil {
 			return ip
 		}
 	}
+	if isFakeIPBenchRange(s.localIP) {
+		if realIP := detectNonFakeIPv4(); realIP != nil {
+			return realIP
+		}
+	}
 	return s.localIP
 }
 
 func (s *sipSession) localBindIP() net.IP {
+	if isFakeIPBenchRange(s.localIP) {
+		return net.IPv4zero
+	}
 	return s.localIP
 }
 
@@ -1904,11 +1946,15 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 	errMu.Lock()
 	dlErr, ulErr := downlinkErr, uplinkErr
 	errMu.Unlock()
+	rawRx, srtpFail, ptMismatch := bc.rtp.rxDiagnostics()
 	bc.gateway.logger.Info("SIP bridge media ended",
 		"call_id", bc.sipCallID,
 		"direction", direction,
 		"tx_frames", txFrames.Load(),
 		"rx_frames", rxFrames.Load(),
+		"raw_rx_pkts", rawRx,
+		"srtp_fail_pkts", srtpFail,
+		"pt_mismatch_pkts", ptMismatch,
 		"downlink_err", dlErr,
 		"uplink_err", ulErr,
 	)
