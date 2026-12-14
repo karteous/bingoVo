@@ -619,6 +619,16 @@ func migrationStatements(version int) []string {
 			)`,
 			`CREATE INDEX IF NOT EXISTS call_records_started_idx ON call_records(started_at DESC, id DESC)`,
 		}
+	case 32:
+		return []string{
+			`CREATE TABLE IF NOT EXISTS sms_pruned_modem_records (
+				hardware_key TEXT NOT NULL,
+				modem_record_id TEXT NOT NULL,
+				iccid TEXT NOT NULL,
+				imsi TEXT NOT NULL,
+				PRIMARY KEY (hardware_key, modem_record_id, iccid, imsi)
+			) WITHOUT ROWID`,
+		}
 	default:
 		return nil
 	}
