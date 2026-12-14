@@ -407,6 +407,9 @@ func TestGeminiLiveSessionFlow(t *testing.T) {
 	if sNode["model"] != "models/gemini-4-live" {
 		t.Fatalf("setup model = %v, want models/gemini-4-live", sNode["model"])
 	}
+	if _, ok := sNode["realtimeInputConfig"].(map[string]any); !ok {
+		t.Fatalf("expected realtimeInputConfig in gemini setup, got %#v", sNode["realtimeInputConfig"])
+	}
 	if !toolAck {
 		t.Fatal("expected toolResponse for end_call")
 	}

@@ -284,8 +284,13 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				return
 			case frame := <-line.Frames():
 				frames.Add(1)
-				loudness.Add(int64(meanLevel(frame)))
+				level := meanLevel(frame)
+				loudness.Add(int64(level))
 				lastFrame.Store(time.Now().UnixNano())
+				// 半双工回声抑制：AI 正在播放且对方未大声插话时，对回传的回声/底噪做深度衰减，防止自打断吞音
+				if line.Queued() > 0 && level < 2500 {
+					frame = attenuatePCM(frame, 0.05)
+				}
 				if upsample {
 					frame = up.process(frame)
 				}
@@ -437,6 +442,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				usage.SpeechTurns++
 				heardAt = time.Time{}
 				line.Flush()
+				down.reset()
 				fast.reset()
 				endReply()
 				if responding && !ending {
@@ -506,6 +512,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				if !muted {
 					line.Play(fast.flush())
 				}
+				down.reset()
 				line.EndSpeech()
 				usage.InputTokens += e.Response.Usage.InputTokens
 				usage.OutputTokens += e.Response.Usage.OutputTokens
@@ -545,4 +552,15 @@ func meanLevel(pcm []byte) float64 {
 		return 0
 	}
 	return math.Sqrt(sum / float64(n))
+}
+
+func attenuatePCM(pcm []byte, gain float64) []byte {
+	out := make([]byte, len(pcm))
+	for i := 0; i+1 < len(pcm); i += 2 {
+		v := float64(int16(uint16(pcm[i])|uint16(pcm[i+1])<<8)) * gain
+		s := int16(max(-32768, min(32767, math.Round(v))))
+		out[i] = byte(s)
+		out[i+1] = byte(uint16(s) >> 8)
+	}
+	return out
 }

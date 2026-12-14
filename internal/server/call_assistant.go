@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,9 +31,9 @@ const (
 	assistantFrameDuration = 20 * time.Millisecond
 	assistantFrameSamples  = assistantSampleRate / 50 // 160 samples = 20 ms
 	assistantFrameBytes    = assistantFrameSamples * 2
-	assistantPrebuffer     = 300 * assistantBytesPerSec / 1000
-	assistantPrebufferStep = 200 * assistantBytesPerSec / 1000
-	assistantPrebufferMax  = 2 * assistantBytesPerSec
+	assistantPrebuffer     = 160 * assistantBytesPerSec / 1000
+	assistantPrebufferStep = 100 * assistantBytesPerSec / 1000
+	assistantPrebufferMax  = 600 * assistantBytesPerSec / 1000
 	assistantMaxAudioBuf   = 120 * assistantBytesPerSec
 	assistantReadyWait     = 8 * time.Second
 )
@@ -1018,7 +1019,9 @@ func (c *assistantCallSession) Transcript(role, text string, final bool) {
 func (c *assistantCallSession) Lines() []assistant.TranscriptLine {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([]assistant.TranscriptLine(nil), c.lines...)
+	lines := make([]assistant.TranscriptLine, len(c.lines))
+	copy(lines, c.lines)
+	return lines
 }
 
 func (c *assistantCallSession) Hangup(ctx context.Context) error {
@@ -1062,6 +1065,8 @@ func (c *assistantCallSession) Note(ctx context.Context, level, text string) {
 func (c *assistantCallSession) status() AssistantDeviceStatus {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	lines := make([]assistant.TranscriptLine, len(c.lines))
+	copy(lines, c.lines)
 	return AssistantDeviceStatus{
 		DeviceID: c.deviceID,
 		RecordID: c.recordID,
@@ -1069,7 +1074,7 @@ func (c *assistantCallSession) status() AssistantDeviceStatus {
 		Active:   true,
 		Phase:    c.phase,
 		Error:    c.errText,
-		Lines:    append([]assistant.TranscriptLine(nil), c.lines...),
+		Lines:    lines,
 	}
 }
 
@@ -1213,6 +1218,11 @@ func (c *assistantCallSession) start() {
 		defer ticker.Stop()
 		silence := make([]int16, assistantFrameSamples)
 		samples := make([]int16, assistantFrameSamples)
+		fadeBuf := make([]int16, assistantFrameSamples)
+		const fadeSamples = 32 // 4 ms @ 8 kHz
+		wasSpeech := false
+		var lastSample int16
+		loggedWriteErr := false
 		for {
 			select {
 			case <-c.done:
@@ -1224,8 +1234,28 @@ func (c *assistantCallSession) start() {
 					for i := range samples {
 						samples[i] = int16(binary.LittleEndian.Uint16(frame[i*2:]))
 					}
+					if !wasSpeech {
+						for i := 0; i < fadeSamples && i < len(samples); i++ {
+							samples[i] = int16(int32(samples[i]) * int32(i+1) / fadeSamples)
+						}
+					}
+					wasSpeech = true
+					lastSample = samples[len(samples)-1]
 					toWrite = samples
+				} else if wasSpeech && lastSample != 0 {
+					for i := range fadeBuf {
+						if i < fadeSamples {
+							fadeBuf[i] = int16(int32(lastSample) * int32(fadeSamples-1-i) / fadeSamples)
+						} else {
+							fadeBuf[i] = 0
+						}
+					}
+					wasSpeech = false
+					lastSample = 0
+					toWrite = fadeBuf
 				} else {
+					wasSpeech = false
+					lastSample = 0
 					toWrite = silence
 				}
 				if c.recorder != nil {
@@ -1233,7 +1263,13 @@ func (c *assistantCallSession) start() {
 				}
 				c.broadcastListen(toWrite, c.takeCallerMixSamples())
 				if err := c.media.WritePCM(toWrite); err != nil {
-					return
+					if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
+						return
+					}
+					if !loggedWriteErr && c.mgr.s.logger != nil {
+						loggedWriteErr = true
+						c.mgr.s.logger.Warn("assistant uplink WritePCM error", "device_id", c.deviceID, "error", err)
+					}
 				}
 			}
 		}

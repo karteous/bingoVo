@@ -34,7 +34,7 @@ const (
 	DefaultGreeting = "喂，您好，请问是哪位呀？"
 	defaultDelay    = 10
 	defaultMaxSec   = 180
-	defaultRate     = 1.1
+	defaultRate     = 1.0
 	defaultDaily    = 20
 	defaultPerPeer  = 3
 	defaultTurns    = 12

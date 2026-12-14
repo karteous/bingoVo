@@ -365,7 +365,11 @@ export default function PhonePage() {
         const src = audioCtx.createBufferSource();
         src.buffer = buf;
         src.connect(audioCtx.destination);
-        const startAt = Math.max(audioCtx.currentTime, listenNextTimeRef.current);
+        const now = audioCtx.currentTime;
+        if (listenNextTimeRef.current < now || listenNextTimeRef.current > now + 0.5) {
+          listenNextTimeRef.current = now + 0.04;
+        }
+        const startAt = listenNextTimeRef.current;
         src.start(startAt);
         listenNextTimeRef.current = startAt + count / 8000;
       };
@@ -715,12 +719,12 @@ export default function PhonePage() {
               </div>
 
               <div className="min-h-0 flex-1 space-y-2 overflow-y-auto rounded-2xl bg-gray-50/80 p-3 dark:bg-white/[0.04]">
-                {selectedAssistant.lines.length === 0 ? (
+                {(selectedAssistant.lines ?? []).length === 0 ? (
                   <div className="flex h-full items-center justify-center text-xs text-gray-400">
                     {t("等待对方或 AI 开口…")}
                   </div>
                 ) : (
-                  selectedAssistant.lines.map((line, i) => (
+                  (selectedAssistant.lines ?? []).map((line, i) => (
                     <div key={i} className={`flex ${line.role === "assistant" ? "justify-end" : "justify-start"}`}>
                       <div
                         className={`max-w-[85%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${

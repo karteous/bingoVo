@@ -89,3 +89,13 @@ func (d *decimator) process(in []byte) []byte {
 	d.next -= drop
 	return out
 }
+
+func (d *decimator) reset() {
+	if d.ratio <= 1 {
+		d.carry = nil
+		return
+	}
+	clear(d.hist)
+	d.carry = nil
+	d.next = len(d.taps) - 1
+}

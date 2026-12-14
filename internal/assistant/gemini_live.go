@@ -328,7 +328,7 @@ func (g *geminiTransport) events(ctx context.Context) (<-chan serverEvent, <-cha
 					}
 				}
 
-				if sc.TurnComplete || sc.GenerationComplete {
+				if sc.TurnComplete {
 					audioCarry = nil
 					if !flushInput() {
 						return
@@ -430,6 +430,15 @@ func geminiSetupPayload(cfg Config, prompt string) map[string]any {
 			},
 			"inputAudioTranscription":  map[string]any{},
 			"outputAudioTranscription": map[string]any{},
+			"realtimeInputConfig": map[string]any{
+				"automaticActivityDetection": map[string]any{
+					"disabled":                 false,
+					"startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
+					"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
+					"prefixPaddingMs":          40,
+					"silenceDurationMs":        600,
+				},
+			},
 			"tools": []any{
 				map[string]any{
 					"functionDeclarations": []any{
