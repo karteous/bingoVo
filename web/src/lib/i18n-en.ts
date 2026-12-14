@@ -1659,5 +1659,16 @@ export const EN_DICT: Record<string, string> = {
   "APNs 推送环境": "APNs Environment",
   "启用 AES-256-GCM 载荷加密": "Encrypt Push Payload (AES-256-GCM)",
   "使用 push_secret 对推送来电号码进行端到端加密。": "End-to-end encrypt caller details using push_secret.",
+  "SIP 语音网关": "SIP Voice Gateway",
+  "手机 SIP 客户端直连本机，单账号直接拨号并接收 VoWiFi / 蜂窝来电": "Connect your phone SIP client directly to VoCat with a single account to dial and receive calls.",
+  "通过外部 SIP 服务器转发 VoWiFi 与蜂窝来电到手机端": "Relay VoWiFi and cellular incoming calls to your phone via an external SIP server.",
+  "内置 SIP 服务器（单账号直连）": "Built-in SIP Server (Single Account)",
+  "外连 SIP 服务器（如 Linphone）": "External SIP Server (e.g. Linphone)",
+  "服务与登录凭据": "Server & Credentials",
+  "外部 SIP 服务器与账号": "External SIP Server & Account",
+  "粘贴 JSON 导入": "Paste JSON",
+  "载荷加密（AES-256-GCM）": "Payload Encryption (AES-256-GCM)",
+  "端到端加密推送主叫号码": "End-to-end encrypt caller ID",
+  "开启后，在 VoCat 网页端点击拨号时同步呼叫手机 SIP 客户端接听语音。": "When enabled, dialing from the VoCat web UI also rings your mobile SIP client to bridge audio.",
 
 };
