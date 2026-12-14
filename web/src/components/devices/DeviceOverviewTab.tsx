@@ -7,7 +7,6 @@ import { OverviewSimPanel } from "./OverviewSimPanel";
 import { OverviewNetworkPanel } from "./OverviewNetworkPanel";
 import { OverviewTrafficChart } from "./OverviewTrafficChart";
 import { OperatorSelectionDialog } from "./OperatorSelectionDialog";
-import { VoiceCallPanel } from "./VoiceCallPanel";
 import type { DeviceDetail } from "./types";
 import { useI18n } from "../../lib/i18n";
 import { isVoWiFiInUse } from "./shared";
@@ -61,7 +60,6 @@ export function DeviceOverviewTab(props: DeviceOverviewTabProps) {
           trafficSpeedTx={props.trafficSpeedTx}
 		/> : null}
       </div>
-      {(!wifiCallingOnly || device.vowifiRuntime?.imsReady) ? <VoiceCallPanel device={device} /> : null}
       {device.developerEnabled && device.networkEnabled && device.id ? <OverviewTrafficChart deviceId={device.id} /> : null}
 	  {device?.id && !wifiCallingOnly ? (
         <OperatorSelectionDialog
