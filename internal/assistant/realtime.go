@@ -112,6 +112,8 @@ type serverEvent struct {
 	Transcript string `json:"transcript"`
 	Name       string `json:"name"`
 	CallID     string `json:"call_id"`
+	SampleRate int    `json:"-"`
+	AudioMime  string `json:"-"`
 	Error      *struct {
 		Type    string `json:"type"`
 		Code    string `json:"code"`

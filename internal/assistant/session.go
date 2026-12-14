@@ -49,6 +49,7 @@ type Usage struct {
 	InputTokens  int     `json:"input_tokens"`
 	OutputTokens int     `json:"output_tokens"`
 	Format       string  `json:"format,omitempty"`
+	AudioMime    string  `json:"audio_mime,omitempty"`
 	ArrivalSpeed float64 `json:"arrival_speed,omitempty"`
 
 	TalkSec     float64 `json:"talk_sec,omitempty"`
@@ -252,8 +253,9 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 	defer cancel()
 	defer ss.close()
 	c, events, readErr, format, prompt := ss.c, ss.events, ss.readErr, ss.format, ss.prompt
+	outRate := format.out
 	usage.Format = format.String()
-	down := newDecimator(format.out)
+	down := newDecimator(outRate)
 	fast := newStretcher(cfg.SpeechRate)
 	if err := c.sendStartGreeting(ctx, connectedCue); err != nil {
 		return usage, err
@@ -269,6 +271,10 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 		var up upsampler
 		var batch []byte
 		upsample := format.in != lineRate
+		batchFrames := sendEvery
+		if cfg.Provider == ProviderGemini {
+			batchFrames = 2 // 40 ms chunks recommended for Gemini Live VAD
+		}
 		n := 0
 		for {
 			select {
@@ -284,7 +290,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 					frame = up.process(frame)
 				}
 				batch = append(batch, frame...)
-				if n++; n%sendEvery != 0 {
+				if n++; n%batchFrames != 0 {
 					continue
 				}
 				err := c.sendAudio(ctx, batch)
@@ -458,6 +464,14 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				}
 				spoken.Reset()
 			case "response.audio.delta":
+				if e.AudioMime != "" && usage.AudioMime == "" {
+					usage.AudioMime = e.AudioMime
+				}
+				if e.SampleRate > 0 && e.SampleRate != outRate && e.SampleRate%lineRate == 0 {
+					outRate = e.SampleRate
+					down = newDecimator(outRate)
+					usage.Format = audioFormat{in: format.in, out: outRate}.String()
+				}
 				if pcm, err := base64.StdEncoding.DecodeString(e.Delta); err == nil && !muted {
 					speech := down.process(pcm)
 					if firstAudio.IsZero() {

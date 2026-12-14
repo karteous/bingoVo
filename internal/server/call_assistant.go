@@ -816,7 +816,6 @@ func (m *callAssistantManager) pickup(ctx context.Context, p *pendingAssistantCa
 			return errors.New("设备不支持语音通道")
 		}
 		opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		_, _ = m.s.devices.ExecuteAT(opCtx, physicalID, "AT+QPCMV=1,0")
 		resp, err := m.s.devices.ExecuteAT(opCtx, physicalID, "ATA")
 		cancel()
 		if err != nil {

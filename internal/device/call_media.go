@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -39,11 +40,69 @@ type cellularCallMedia struct {
 	manager    *Manager
 	deviceID   string
 	port       serial.Port
+	readBuf    []byte
+	aligner    pcmAligner
 	writeMu    sync.Mutex
 	closeOnce  sync.Once
 	closedCh   chan struct{}
 	onClose    func()
 	pcmEnabled bool
+}
+
+// pcmAligner repairs 16-bit sample boundary shifts on USB NMEA PCM streams
+// when the modem occasionally emits an odd byte count, turning speech into
+// loud static noise.
+type pcmAligner struct {
+	misses    int
+	realigned int
+}
+
+const (
+	pcmAlignMinRMS  = 1000.0
+	pcmAlignBadAt   = 0.7
+	pcmAlignGoodAt  = 0.45
+	pcmAlignConfirm = 3
+)
+
+func (a *pcmAligner) check(p []byte) bool {
+	if len(p) < cellularPCMFrameBytes+1 {
+		return false
+	}
+	now, rms := pcmRoughness(p[:cellularPCMFrameBytes])
+	later, _ := pcmRoughness(p[1 : cellularPCMFrameBytes+1])
+	if rms < pcmAlignMinRMS || now <= pcmAlignBadAt || later >= pcmAlignGoodAt {
+		a.misses = 0
+		return false
+	}
+	a.misses++
+	if a.misses < pcmAlignConfirm {
+		return false
+	}
+	a.misses = 0
+	a.realigned++
+	return true
+}
+
+func pcmRoughness(frame []byte) (ratio, rms float64) {
+	n := len(frame) / 2
+	if n < 2 {
+		return 0, 0
+	}
+	var sum, steps float64
+	prev := 0.0
+	for i := 0; i < n; i++ {
+		v := float64(int16(uint16(frame[2*i]) | uint16(frame[2*i+1])<<8))
+		sum += v * v
+		if i > 0 {
+			steps += math.Abs(v - prev)
+		}
+		prev = v
+	}
+	rms = math.Sqrt(sum / float64(n))
+	if rms == 0 {
+		return 0, 0
+	}
+	return steps / float64(n-1) / rms, rms
 }
 
 var (
@@ -133,38 +192,46 @@ func findNMEAPortPath(candidate modem.Candidate) string {
 }
 
 func (m *cellularCallMedia) ReadPCM(ctx context.Context) ([]int16, error) {
-	buf := make([]byte, cellularPCMFrameBytes)
-	offset := 0
-	for offset < len(buf) {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-m.closedCh:
-			return nil, io.EOF
-		default:
-		}
-		n, err := m.port.Read(buf[offset:])
-		if n > 0 {
-			offset += n
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, io.EOF
-			}
+	tmp := make([]byte, 1024)
+	for {
+		for len(m.readBuf) < cellularPCMFrameBytes+1 {
 			select {
-			case <-m.closedCh:
-				return nil, io.EOF
 			case <-ctx.Done():
 				return nil, ctx.Err()
+			case <-m.closedCh:
+				return nil, io.EOF
 			default:
-				return nil, err
+			}
+			n, err := m.port.Read(tmp)
+			if n > 0 {
+				m.readBuf = append(m.readBuf, tmp[:n]...)
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil, io.EOF
+				}
+				select {
+				case <-m.closedCh:
+					return nil, io.EOF
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				default:
+					return nil, err
+				}
 			}
 		}
+		if m.aligner.check(m.readBuf) {
+			m.readBuf = append(m.readBuf[:0], m.readBuf[1:]...)
+			continue
+		}
+		break
 	}
 	samples := make([]int16, cellularPCMFrameSamples)
 	for i := range samples {
-		samples[i] = int16(binary.LittleEndian.Uint16(buf[i*2:]))
+		samples[i] = int16(binary.LittleEndian.Uint16(m.readBuf[i*2:]))
 	}
+	rem := copy(m.readBuf, m.readBuf[cellularPCMFrameBytes:])
+	m.readBuf = m.readBuf[:rem]
 	return samples, nil
 }
 

@@ -343,9 +343,8 @@ func TestGeminiLiveSessionFlow(t *testing.T) {
 				})
 			}
 			if ri, ok := in["realtimeInput"].(map[string]any); ok {
-				if chunks, ok := ri["mediaChunks"].([]any); ok && len(chunks) > 0 {
-					c0 := chunks[0].(map[string]any)
-					b, _ := base64.StdEncoding.DecodeString(c0["data"].(string))
+				if audioObj, ok := ri["audio"].(map[string]any); ok {
+					b, _ := base64.StdEncoding.DecodeString(audioObj["data"].(string))
 					audioBytes += len(b)
 					if audioBytes >= 32000 {
 						sendJSON(map[string]any{
@@ -424,5 +423,25 @@ func TestGeminiLiveSessionFlow(t *testing.T) {
 	}
 	if usage.InputTokens != 12 || usage.OutputTokens != 8 {
 		t.Fatalf("usage = %+v", usage)
+	}
+}
+
+func TestParseAudioMimeType(t *testing.T) {
+	cases := []struct {
+		mime   string
+		rate   int
+		bigEnd bool
+	}{
+		{"", 24000, false},
+		{"audio/pcm;rate=24000", 24000, false},
+		{"audio/pcm;rate=16000", 16000, false},
+		{"audio/L16;rate=24000", 24000, true},
+		{"audio/l16;rate=16000;endian=little", 16000, false},
+	}
+	for _, tc := range cases {
+		rate, bigEnd := parseAudioMimeType(tc.mime)
+		if rate != tc.rate || bigEnd != tc.bigEnd {
+			t.Fatalf("parseAudioMimeType(%q) = (%d, %v), want (%d, %v)", tc.mime, rate, bigEnd, tc.rate, tc.bigEnd)
+		}
 	}
 }

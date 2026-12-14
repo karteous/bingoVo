@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,11 +86,9 @@ func (g *geminiTransport) sendStartGreeting(ctx context.Context, cue string) err
 func (g *geminiTransport) sendAudio(ctx context.Context, pcm []byte) error {
 	return g.sendJSON(ctx, map[string]any{
 		"realtimeInput": map[string]any{
-			"mediaChunks": []any{
-				map[string]any{
-					"mimeType": "audio/pcm;rate=16000",
-					"data":     base64.StdEncoding.EncodeToString(pcm),
-				},
+			"audio": map[string]any{
+				"mimeType": "audio/pcm;rate=16000",
+				"data":     base64.StdEncoding.EncodeToString(pcm),
 			},
 		},
 	})
@@ -189,6 +188,7 @@ func (g *geminiTransport) events(ctx context.Context) (<-chan serverEvent, <-cha
 
 		responding := false
 		var inBuf strings.Builder
+		var audioCarry []byte
 
 		flushInput := func() bool {
 			if inBuf.Len() == 0 {
@@ -261,7 +261,11 @@ func (g *geminiTransport) events(ctx context.Context) (<-chan serverEvent, <-cha
 				}
 
 				if sc.Interrupted {
+					audioCarry = nil
 					if !flushInput() {
+						return
+					}
+					if !emit(serverEvent{Type: "input_audio_buffer.speech_started"}) {
 						return
 					}
 					if responding {
@@ -270,21 +274,41 @@ func (g *geminiTransport) events(ctx context.Context) (<-chan serverEvent, <-cha
 							return
 						}
 					}
-					if !emit(serverEvent{Type: "input_audio_buffer.speech_started"}) {
-						return
-					}
 				}
 
 				if sc.ModelTurn != nil {
 					for _, part := range sc.ModelTurn.Parts {
 						if part.InlineData != nil && part.InlineData.Data != "" &&
-							(part.InlineData.MimeType == "" || strings.HasPrefix(part.InlineData.MimeType, "audio/")) {
+							(part.InlineData.MimeType == "" || strings.HasPrefix(strings.ToLower(part.InlineData.MimeType), "audio/")) {
 							if !ensureResponding() {
 								return
 							}
+							rate, bigEndian := parseAudioMimeType(part.InlineData.MimeType)
+							pcm, err := base64.StdEncoding.DecodeString(part.InlineData.Data)
+							if err != nil {
+								continue
+							}
+							if len(audioCarry) > 0 {
+								pcm = append(audioCarry, pcm...)
+								audioCarry = nil
+							}
+							if len(pcm)%2 == 1 {
+								audioCarry = []byte{pcm[len(pcm)-1]}
+								pcm = pcm[:len(pcm)-1]
+							}
+							if len(pcm) == 0 {
+								continue
+							}
+							if bigEndian {
+								for i := 0; i+1 < len(pcm); i += 2 {
+									pcm[i], pcm[i+1] = pcm[i+1], pcm[i]
+								}
+							}
 							if !emit(serverEvent{
-								Type:  "response.audio.delta",
-								Delta: part.InlineData.Data,
+								Type:       "response.audio.delta",
+								Delta:      base64.StdEncoding.EncodeToString(pcm),
+								SampleRate: rate,
+								AudioMime:  part.InlineData.MimeType,
 							}) {
 								return
 							}
@@ -305,6 +329,7 @@ func (g *geminiTransport) events(ctx context.Context) (<-chan serverEvent, <-cha
 				}
 
 				if sc.TurnComplete || sc.GenerationComplete {
+					audioCarry = nil
 					if !flushInput() {
 						return
 					}
@@ -339,6 +364,40 @@ func (g *geminiTransport) events(ctx context.Context) (<-chan serverEvent, <-cha
 		}
 	}()
 	return out, errc
+}
+
+func parseAudioMimeType(mime string) (rate int, bigEndian bool) {
+	rate = 24000
+	trimmed := strings.TrimSpace(mime)
+	if trimmed == "" {
+		return rate, false
+	}
+	parts := strings.Split(trimmed, ";")
+	mediaType := strings.ToLower(strings.TrimSpace(parts[0]))
+	if mediaType == "audio/l16" {
+		bigEndian = true
+	}
+	for _, p := range parts[1:] {
+		k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.ToLower(strings.TrimSpace(v))
+		switch k {
+		case "rate":
+			if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+				rate = parsed
+			}
+		case "endian", "endianness":
+			if v == "little" {
+				bigEndian = false
+			} else if v == "big" {
+				bigEndian = true
+			}
+		}
+	}
+	return rate, bigEndian
 }
 
 func geminiModelResource(model string) string {
