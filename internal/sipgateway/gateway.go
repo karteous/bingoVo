@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,6 +49,22 @@ type DeviceBrief struct {
 	Transport string
 }
 
+// IncomingSMS describes an inbound cellular/VoWiFi SMS to forward to a SIP client.
+type IncomingSMS struct {
+	DeviceID    string
+	DeviceLabel string
+	Sender      string
+	Body        string
+	Timestamp   time.Time
+}
+
+type pendingSIPMessage struct {
+	senderUser  string
+	displayName string
+	body        string
+	enqueuedAt  time.Time
+}
+
 // Backend bridges SIP gateway actions to VoCat's cellular and VoWiFi subsystems.
 type Backend interface {
 	ListDevices(ctx context.Context) []DeviceBrief
@@ -56,6 +73,7 @@ type Backend interface {
 	OpenCallMedia(ctx context.Context, deviceID, transport, callID string) (CallMedia, error)
 	HangupCall(ctx context.Context, deviceID, transport, callID string) error
 	SendDTMF(ctx context.Context, deviceID, transport, callID string, digit byte) error
+	SendSMS(ctx context.Context, deviceID, phone, body string) error
 	IsCallAlive(ctx context.Context, deviceID, transport, callID string) (alive bool, state string)
 	StartBridgeRecord(ctx context.Context, deviceID, peerNumber, direction, transport string) (recordID int64, recorder Recorder, startedAt time.Time)
 	FinishBridgeRecord(deviceID string, recordID int64, startedAt time.Time, recorder Recorder)
@@ -91,6 +109,9 @@ type Gateway struct {
 	yakPusher  *yakAPNsPusher
 	regWaitMu  sync.Mutex
 	regWaiters map[chan *sipSession]struct{}
+
+	pendingSMSMu sync.Mutex
+	pendingSMS   []pendingSIPMessage
 }
 
 // New creates a new SIP Gateway instance.
@@ -207,6 +228,151 @@ func (g *Gateway) notifyClientRegistered(sess *sipSession) {
 		delete(g.regWaiters, ch)
 	}
 	g.regWaitMu.Unlock()
+
+	pending := g.takePendingSMS()
+	if len(pending) > 0 {
+		go g.flushPendingSMS(sess, pending)
+	}
+}
+
+const (
+	pendingSIPMessageMaxCount = 50
+	pendingSIPMessageTTL      = 24 * time.Hour
+)
+
+// ShouldForwardSMS reports whether inbound SMS should be forwarded to the connected SIP client.
+func (g *Gateway) ShouldForwardSMS() bool {
+	cfg := g.currentConfig()
+	return cfg.Enabled && cfg.IsServerMode()
+}
+
+// HandleIncomingSMS forwards an inbound cellular/VoWiFi SMS to the registered SIP client
+// (or via YakPhone APNs alert push / pending queue when offline) in server mode.
+func (g *Gateway) HandleIncomingSMS(sms IncomingSMS) {
+	cfg := g.currentConfig()
+	if !cfg.Enabled || !cfg.IsServerMode() || !cfg.MatchesDevice(sms.DeviceID) {
+		return
+	}
+	if strings.TrimSpace(sms.Body) == "" {
+		return
+	}
+
+	senderRaw := strings.TrimSpace(sms.Sender)
+	senderUser := sanitizeSIPURIUser(senderRaw)
+	if senderUser == "" {
+		senderUser = "unknown"
+	}
+	displayName := firstNonEmpty(senderRaw, "unknown")
+	senderURI := fmt.Sprintf("sip:%s@%s", senderUser, formatURIHost(cfg.EffectiveDomain()))
+
+	go func() {
+		if sess := g.currentSession(); sess != nil && sess.isRegistered() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			status, err := sess.sendServerIncomingSMS(ctx, senderUser, displayName, sms.Body)
+			cancel()
+			if err == nil && status >= 200 && status < 300 {
+				g.logger.Info("SIP server incoming SMS delivered", "device_id", sms.DeviceID, "sender", senderRaw, "status", status)
+				return
+			}
+			g.logger.Warn("SIP server incoming SMS delivery failed", "device_id", sms.DeviceID, "sender", senderRaw, "status", status, "error", err)
+		}
+
+		if cfg.HasYakAlertPush() && g.yakPusher != nil {
+			pushCtx, pushCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			apnsID, err := g.yakPusher.SendIncomingMessage(pushCtx, cfg, senderURI, displayName, sms.Body)
+			pushCancel()
+			if err != nil {
+				g.logger.Warn("YakPhone APNs alert push failed", "sender", senderRaw, "apns_id", apnsID, "error", err)
+			} else {
+				g.logger.Info("YakPhone APNs alert push sent", "sender", senderRaw, "apns_id", apnsID)
+				return
+			}
+		}
+
+		g.enqueuePendingSMS(pendingSIPMessage{
+			senderUser:  senderUser,
+			displayName: displayName,
+			body:        sms.Body,
+			enqueuedAt:  time.Now(),
+		})
+		g.logger.Info("SIP server incoming SMS queued for next client registration", "device_id", sms.DeviceID, "sender", senderRaw)
+	}()
+}
+
+func (g *Gateway) enqueuePendingSMS(msg pendingSIPMessage) {
+	now := time.Now()
+	g.pendingSMSMu.Lock()
+	defer g.pendingSMSMu.Unlock()
+	kept := g.pendingSMS[:0]
+	for _, item := range g.pendingSMS {
+		if now.Sub(item.enqueuedAt) <= pendingSIPMessageTTL {
+			kept = append(kept, item)
+		}
+	}
+	kept = append(kept, msg)
+	if len(kept) > pendingSIPMessageMaxCount {
+		kept = kept[len(kept)-pendingSIPMessageMaxCount:]
+	}
+	g.pendingSMS = append([]pendingSIPMessage(nil), kept...)
+}
+
+func (g *Gateway) takePendingSMS() []pendingSIPMessage {
+	now := time.Now()
+	g.pendingSMSMu.Lock()
+	defer g.pendingSMSMu.Unlock()
+	if len(g.pendingSMS) == 0 {
+		return nil
+	}
+	var out []pendingSIPMessage
+	for _, item := range g.pendingSMS {
+		if now.Sub(item.enqueuedAt) <= pendingSIPMessageTTL {
+			out = append(out, item)
+		}
+	}
+	g.pendingSMS = nil
+	return out
+}
+
+func (g *Gateway) requeuePendingSMSFront(msgs []pendingSIPMessage) {
+	if len(msgs) == 0 {
+		return
+	}
+	now := time.Now()
+	g.pendingSMSMu.Lock()
+	defer g.pendingSMSMu.Unlock()
+	merged := make([]pendingSIPMessage, 0, len(msgs)+len(g.pendingSMS))
+	for _, item := range msgs {
+		if now.Sub(item.enqueuedAt) <= pendingSIPMessageTTL {
+			merged = append(merged, item)
+		}
+	}
+	for _, item := range g.pendingSMS {
+		if now.Sub(item.enqueuedAt) <= pendingSIPMessageTTL {
+			merged = append(merged, item)
+		}
+	}
+	if len(merged) > pendingSIPMessageMaxCount {
+		merged = merged[len(merged)-pendingSIPMessageMaxCount:]
+	}
+	g.pendingSMS = merged
+}
+
+func (g *Gateway) flushPendingSMS(sess *sipSession, pending []pendingSIPMessage) {
+	for i, msg := range pending {
+		if !sess.isRegistered() {
+			g.requeuePendingSMSFront(pending[i:])
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		status, err := sess.sendServerIncomingSMS(ctx, msg.senderUser, msg.displayName, msg.body)
+		cancel()
+		if err != nil || status < 200 || status >= 300 {
+			g.logger.Warn("SIP server queued SMS delivery failed", "sender", msg.displayName, "status", status, "error", err)
+			g.requeuePendingSMSFront(pending[i:])
+			return
+		}
+	}
+	g.logger.Info("SIP server queued SMS delivered", "count", len(pending))
 }
 
 func (g *Gateway) waitForClientRegister(ctx context.Context) *sipSession {
@@ -662,6 +828,100 @@ func parseServerDialTarget(requestURI, selfUsername string) (deviceIndex int, nu
 		return 0, user, false
 	}
 	return 0, "", false
+}
+
+// parseServerSMSTarget extracts the SMS recipient phone number and optional *<index>*<phone> prefix
+// from Request-URI (falling back to To header when Request-URI has no user part).
+func parseServerSMSTarget(requestURI, toHeader, selfUsername string) (deviceIndex int, number string, isSelf bool) {
+	extractUser := func(raw string) string {
+		user := strings.TrimSpace(raw)
+		user = strings.Trim(user, "<>")
+		if semi := strings.IndexByte(user, ';'); semi >= 0 {
+			user = user[:semi]
+		}
+		lower := strings.ToLower(user)
+		switch {
+		case strings.HasPrefix(lower, "sip:"):
+			user = user[4:]
+		case strings.HasPrefix(lower, "sips:"):
+			user = user[5:]
+		case strings.HasPrefix(lower, "tel:"):
+			user = user[4:]
+		}
+		if at := strings.IndexByte(user, '@'); at >= 0 {
+			user = user[:at]
+		} else if strings.HasPrefix(lower, "sip:") || strings.HasPrefix(lower, "sips:") {
+			// Request-URI like sip:vocat has no user part, only domain.
+			return ""
+		}
+		user = strings.TrimSpace(user)
+		if unescaped, err := url.PathUnescape(user); err == nil {
+			user = strings.TrimSpace(unescaped)
+		}
+		return user
+	}
+
+	user := extractUser(requestURI)
+	if user == "" && toHeader != "" {
+		user = extractUser(extractHeaderURI(toHeader))
+	}
+	if user == "" {
+		return 0, "", false
+	}
+	if selfUsername != "" && strings.EqualFold(user, strings.TrimSpace(selfUsername)) {
+		return 0, "", true
+	}
+
+	cleanPhone := func(v string) string {
+		return strings.NewReplacer(" ", "", "-", "", "(", "", ")", "").Replace(strings.TrimSpace(v))
+	}
+
+	if strings.HasPrefix(user, "*") {
+		if rest, ok := strings.CutPrefix(user, "*"); ok {
+			if idxStr, numPart, hasSecondStar := strings.Cut(rest, "*"); hasSecondStar && idxStr != "" {
+				cleaned := cleanPhone(numPart)
+				if idx, err := strconv.Atoi(idxStr); err == nil && idx >= 1 && validSMSNumber(cleaned) {
+					return idx, cleaned, false
+				}
+			}
+		}
+	}
+	cleaned := cleanPhone(user)
+	if validSMSNumber(cleaned) {
+		return 0, cleaned, false
+	}
+	return 0, "", false
+}
+
+func validSMSNumber(v string) bool {
+	if len(v) < 2 || len(v) > 32 {
+		return false
+	}
+	digits := 0
+	for i, ch := range v {
+		if ch >= '0' && ch <= '9' {
+			digits++
+			continue
+		}
+		if i == 0 && ch == '+' {
+			continue
+		}
+		return false
+	}
+	return digits >= 2
+}
+
+func sanitizeSIPURIUser(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= '0' && r <= '9') ||
+			(r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			strings.ContainsRune("+-_.!~*'()", r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // sipSession represents a single connected SIP transport session.
@@ -1167,6 +1427,42 @@ func (s *sipSession) sendSIPMessage(targetURI, text string) {
 			_, _ = s.roundTrip(ctx, callID, cseq, "MESSAGE", buildMsg(cseq, authHdr))
 		}
 	}
+}
+
+func (s *sipSession) sendServerIncomingSMS(ctx context.Context, senderUser, displayName, text string) (int, error) {
+	targetURI := s.peerTargetURI()
+	if targetURI == "" {
+		return 0, errors.New("missing registered client target URI")
+	}
+
+	callID := randomHex(12) + "@" + formatURIHost(s.localIP.String())
+	fromURI := fmt.Sprintf("sip:%s@%s", senderUser, formatURIHost(s.cfg.EffectiveDomain()))
+	fromDisp := sanitizeDisplayName(displayName)
+	fromTag := randomHex(8)
+	fromHdr := fmt.Sprintf("<%s>;tag=%s", fromURI, fromTag)
+	if fromDisp != "" {
+		fromHdr = fmt.Sprintf(`"%s" <%s>;tag=%s`, fromDisp, fromURI, fromTag)
+	}
+	toHdr := fmt.Sprintf("<%s>", s.aorURI())
+
+	cseq := s.nextCSeq()
+	branch := "z9hG4bK" + randomHex(8)
+	headers := []string{
+		fmt.Sprintf("Via: SIP/2.0/%s %s;branch=%s;rport", s.transportUpper(), s.localAddrStr, branch),
+		"Max-Forwards: 70",
+		"From: " + fromHdr,
+		"To: " + toHdr,
+		"Call-ID: " + callID,
+		fmt.Sprintf("CSeq: %d MESSAGE", cseq),
+		"Content-Type: text/plain; charset=utf-8",
+		"User-Agent: VoCat-SIP/1",
+	}
+	raw := buildSIPRequest("MESSAGE", targetURI, headers, []byte(text))
+	resp, err := s.roundTrip(ctx, callID, cseq, "MESSAGE", raw)
+	if err != nil {
+		return 0, err
+	}
+	return resp.StatusCode, nil
 }
 
 func (s *sipSession) dispatchRequest(req *sipMessage) {

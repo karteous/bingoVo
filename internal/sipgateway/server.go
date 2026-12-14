@@ -35,6 +35,17 @@ type sipServer struct {
 	activeSess     *sipSession
 	activeExpires  time.Time
 	activeClientID string
+
+	msgTxMu sync.Mutex
+	msgTx   map[string]*sipMessageTx
+}
+
+type sipMessageTx struct {
+	done      bool
+	status    int
+	reason    string
+	localTag  string
+	createdAt time.Time
 }
 
 func (g *Gateway) runServer(ctx context.Context, cfg Config) error {
@@ -79,6 +90,7 @@ func (g *Gateway) runServer(ctx context.Context, cfg Config) error {
 		nonces:      make(map[string]time.Time),
 		conns:       make(map[net.Conn]struct{}),
 		udpSessions: make(map[string]*sipSession),
+		msgTx:       make(map[string]*sipMessageTx),
 	}
 
 	displayListen := fmt.Sprintf("%s (UDP+TCP)", formatHostPort(bindIP, port))
@@ -428,12 +440,7 @@ func (s *sipServer) handleRequest(
 	case "REGISTER":
 		return s.handleRegister(req, transport, srcAddr, conn, existing)
 	case "MESSAGE":
-		if !s.authorizeRequest(req, transport, srcAddr, conn) {
-			return existing
-		}
-		sess := s.getOrCreateSession(transport, srcAddr, conn, existing)
-		sess.handleIncomingMessage(req)
-		return sess
+		return s.handleMessage(ctx, req, transport, srcAddr, conn, existing)
 	case "INVITE":
 		if !s.authorizeRequest(req, transport, srcAddr, conn) {
 			return existing
@@ -523,6 +530,130 @@ func (s *sipServer) handleRegister(
 		fmt.Sprintf("Expires: %d", expires),
 	}, nil)
 	return sess
+}
+
+func (s *sipServer) handleMessage(
+	ctx context.Context,
+	req *sipMessage,
+	transport string,
+	srcAddr net.Addr,
+	conn net.Conn,
+	existing *sipSession,
+) *sipSession {
+	if !s.authorizeRequest(req, transport, srcAddr, conn) {
+		return existing
+	}
+	sess := s.getOrCreateSession(transport, srcAddr, conn, existing)
+
+	txKey := sipMessageTxKey(req)
+	now := time.Now()
+	s.msgTxMu.Lock()
+	for k, item := range s.msgTx {
+		if now.Sub(item.createdAt) > 60*time.Second {
+			delete(s.msgTx, k)
+		}
+	}
+	if existingTx := s.msgTx[txKey]; existingTx != nil {
+		done := existingTx.done
+		status := existingTx.status
+		reason := existingTx.reason
+		tag := existingTx.localTag
+		s.msgTxMu.Unlock()
+		if done {
+			_ = s.replyDirect(req, transport, srcAddr, conn, status, reason, tag, nil, nil)
+		}
+		return sess
+	}
+	tx := &sipMessageTx{
+		localTag:  randomHex(8),
+		createdAt: now,
+	}
+	s.msgTx[txKey] = tx
+	s.msgTxMu.Unlock()
+
+	finish := func(status int, reason string) {
+		s.msgTxMu.Lock()
+		tx.done = true
+		tx.status = status
+		tx.reason = reason
+		s.msgTxMu.Unlock()
+		_ = s.replyDirect(req, transport, srcAddr, conn, status, reason, tx.localTag, nil, nil)
+	}
+
+	deviceIndex, number, isSelf := parseServerSMSTarget(req.URI, req.value("To"), s.cfg.Username)
+	if isSelf {
+		s.msgTxMu.Lock()
+		tx.done = true
+		tx.status = 200
+		tx.reason = "OK"
+		s.msgTxMu.Unlock()
+		sess.handleIncomingMessage(req)
+		return sess
+	}
+
+	mime := normalizeMIME(req.value("Content-Type"))
+	if mime == "application/im-iscomposing+xml" || mime == "message/imdn+xml" {
+		finish(200, "OK")
+		return sess
+	}
+
+	if number == "" {
+		s.gateway.logger.Warn("SIP server MESSAGE rejected (404 invalid SMS target)", "request_uri", req.URI, "to", req.value("To"))
+		finish(404, "Not Found")
+		return sess
+	}
+
+	text, ok := extractSIPMessageText(req.value("Content-Type"), req.Body)
+	if !ok {
+		s.gateway.logger.Warn("SIP server MESSAGE rejected (415 unsupported media type)", "content_type", req.value("Content-Type"))
+		finish(415, "Unsupported Media Type")
+		return sess
+	}
+	if text == "" {
+		finish(400, "Bad Request")
+		return sess
+	}
+
+	if s.gateway.backend == nil {
+		finish(503, "Service Unavailable")
+		return sess
+	}
+
+	deviceID, err := s.gateway.resolveDialDeviceByIndex(ctx, deviceIndex)
+	if err != nil {
+		s.gateway.logger.Warn("SIP server MESSAGE rejected (503 device unavailable)", "device_index", deviceIndex, "error", err)
+		finish(503, "Service Unavailable")
+		return sess
+	}
+
+	sendCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	err = s.gateway.backend.SendSMS(sendCtx, deviceID, number, text)
+	cancel()
+	if err != nil {
+		s.gateway.logger.Warn("SIP server outbound SMS failed", "device_id", deviceID, "number", number, "error", err)
+		finish(503, "Service Unavailable")
+		return sess
+	}
+
+	s.gateway.logger.Info("SIP server outbound SMS sent", "device_id", deviceID, "number", number, "body_len", len(text))
+	finish(200, "OK")
+	return sess
+}
+
+func sipMessageTxKey(req *sipMessage) string {
+	callID := strings.TrimSpace(req.value("Call-ID"))
+	cseq := strings.TrimSpace(req.value("CSeq"))
+	branch := ""
+	if vias := req.values("Via"); len(vias) > 0 {
+		for _, part := range strings.Split(vias[0], ";") {
+			trimmed := strings.TrimSpace(part)
+			if len(trimmed) > len("branch=") && strings.EqualFold(trimmed[:len("branch=")], "branch=") {
+				branch = strings.TrimSpace(trimmed[len("branch="):])
+				break
+			}
+		}
+	}
+	return callID + "|" + cseq + "|" + branch
 }
 
 func (s *sipServer) handleInvite(ctx context.Context, req *sipMessage, sess *sipSession) {

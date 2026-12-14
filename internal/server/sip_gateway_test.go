@@ -100,4 +100,22 @@ func TestSIPGatewaySettingsAPI(t *testing.T) {
 	if cfg["has_password"] != false {
 		t.Fatalf("expected has_password=false after clear, got %#v", cfg["has_password"])
 	}
+
+	// Server mode with yak_alert_token persists and returns lowercased token.
+	alertToken := "46B2CE7C465ED8CBAE27BDFF5180CA9CA321B2D29A5B245190EBFE0033AA731C"
+	rec = test.request(t, http.MethodPut, "/api/settings/sip-gateway", `{
+		"enabled": false,
+		"mode": "server",
+		"port": 15060,
+		"username": "haus",
+		"yak_alert_token": "`+alertToken+`"
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT yak_alert_token status = %d, body = %s", rec.Code, rec.Body)
+	}
+	data, _ = decodeSettingsResponse(t, rec)["data"].(map[string]any)
+	cfg, _ = data["config"].(map[string]any)
+	if cfg["yak_alert_token"] != "46b2ce7c465ed8cbae27bdff5180ca9ca321b2d29a5b245190ebfe0033aa731c" {
+		t.Fatalf("unexpected yak_alert_token: %#v", cfg["yak_alert_token"])
+	}
 }

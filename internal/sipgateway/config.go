@@ -56,6 +56,7 @@ type Config struct {
 	RTPPortMax         int      `json:"rtp_port_max"`
 	RegisterExpires    int      `json:"register_expires"`
 	YakPushToken       string   `json:"yak_push_token"`
+	YakAlertToken      string   `json:"yak_alert_token"`
 	YakPushSecret      string   `json:"-"`
 	YakPushEnv         string   `json:"yak_push_env"`
 	YakPushEncrypt     bool     `json:"yak_push_encrypt"`
@@ -222,6 +223,13 @@ func NormalizeAndValidate(cfg Config) (Config, error) {
 			return cfg, errors.New("YakPhone VoIP token must be valid hexadecimal")
 		}
 	}
+	cfg.YakAlertToken = strings.ToLower(strings.TrimSpace(cfg.YakAlertToken))
+	if cfg.YakAlertToken != "" {
+		decoded, err := hex.DecodeString(cfg.YakAlertToken)
+		if err != nil || len(decoded) == 0 {
+			return cfg, errors.New("YakPhone alert token must be valid hexadecimal")
+		}
+	}
 	cfg.YakPushEnv = strings.ToLower(strings.TrimSpace(cfg.YakPushEnv))
 	if cfg.YakPushEnv == "" {
 		cfg.YakPushEnv = "production"
@@ -312,6 +320,11 @@ func (c Config) IsServerMode() bool {
 // HasYakPush reports whether direct YakPhone APNs VoIP push is configured in server mode.
 func (c Config) HasYakPush() bool {
 	return c.IsServerMode() && strings.TrimSpace(c.YakPushToken) != "" && strings.TrimSpace(c.YakPushSecret) != ""
+}
+
+// HasYakAlertPush reports whether direct YakPhone APNs message alert push is configured in server mode.
+func (c Config) HasYakAlertPush() bool {
+	return c.IsServerMode() && strings.TrimSpace(c.YakAlertToken) != "" && (!c.YakPushEncrypt || strings.TrimSpace(c.YakPushSecret) != "")
 }
 
 // ValidateYakPushSecret verifies that secret is a strict Base64-encoded 32-byte key.

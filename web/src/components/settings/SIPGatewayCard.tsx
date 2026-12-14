@@ -43,6 +43,7 @@ interface SIPGatewayConfigDTO {
   rtpPortMax: number;
   registerExpires: number;
   yakPushToken?: string;
+  yakAlertToken?: string;
   yakPushEnv?: "production" | "development";
   yakPushEncrypt?: boolean;
   hasYakPushSecret?: boolean;
@@ -97,6 +98,7 @@ interface SIPGatewayForm {
   rtpPortMax: string;
   registerExpires: string;
   yakPushToken: string;
+  yakAlertToken: string;
   yakPushSecret: string;
   hasYakPushSecret: boolean;
   clearYakPushSecret: boolean;
@@ -128,6 +130,7 @@ const DEFAULT_FORM: SIPGatewayForm = {
   rtpPortMax: "",
   registerExpires: "300",
   yakPushToken: "",
+  yakAlertToken: "",
   yakPushSecret: "",
   hasYakPushSecret: false,
   clearYakPushSecret: false,
@@ -165,6 +168,7 @@ function formFromDTO(cfg: SIPGatewayConfigDTO): SIPGatewayForm {
     rtpPortMax: cfg.rtpPortMax > 0 ? String(cfg.rtpPortMax) : "",
     registerExpires: String(cfg.registerExpires || 300),
     yakPushToken: cfg.yakPushToken || "",
+    yakAlertToken: cfg.yakAlertToken || "",
     yakPushSecret: "",
     hasYakPushSecret: cfg.hasYakPushSecret === true,
     clearYakPushSecret: false,
@@ -272,6 +276,7 @@ export function SIPGatewayCard({
         rtpPortMax: Number.isFinite(rtpPortMax) ? rtpPortMax : 0,
         registerExpires: Number.isFinite(registerExpires) ? registerExpires : 300,
         yakPushToken: form.yakPushToken.trim(),
+        yakAlertToken: form.yakAlertToken.trim(),
         clearYakPushSecret: form.clearYakPushSecret,
         yakPushEnv: form.yakPushEnv,
         yakPushEncrypt: form.yakPushEncrypt,
@@ -325,7 +330,10 @@ export function SIPGatewayCard({
   };
 
   const isServer = form.mode === "server";
-  const hasYakPushConfigured = isServer && form.yakPushToken.trim() !== "" && (form.hasYakPushSecret || form.yakPushSecret.trim() !== "");
+  const hasYakPushConfigured =
+    isServer &&
+    ((form.yakPushToken.trim() !== "" && (form.hasYakPushSecret || form.yakPushSecret.trim() !== "")) ||
+      form.yakAlertToken.trim() !== "");
   const badge = statusMeta(status.state, form.mode, t);
 
   const onApplyYakJson = (raw: string) => {
@@ -337,6 +345,9 @@ export function SIPGatewayCard({
       const next: Partial<SIPGatewayForm> = {};
       if (typeof parsed.token === "string" && parsed.token.trim()) {
         next.yakPushToken = parsed.token.trim();
+      }
+      if (typeof parsed.alert_token === "string" && parsed.alert_token.trim()) {
+        next.yakAlertToken = parsed.alert_token.trim();
       }
       if (typeof parsed.push_secret === "string" && parsed.push_secret.trim()) {
         next.yakPushSecret = parsed.push_secret.trim();
@@ -726,10 +737,10 @@ export function SIPGatewayCard({
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <div className="text-sm font-semibold text-gray-800 dark:text-gray-100">
-                    {t("YakPhone 自建来电推送（APNs 锁屏唤醒，选填）")}
+                    {t("YakPhone 自建推送（APNs 来电与短信，选填）")}
                   </div>
                   <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                    {t("直连 Apple APNs 唤醒后台/锁屏中的 YakPhone，无需中继服务器或 Pro 订阅。")}
+                    {t("直连 Apple APNs 唤醒后台/锁屏中的 YakPhone 并推送短信，无需中继服务器或 Pro 订阅。")}
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
@@ -774,6 +785,17 @@ export function SIPGatewayCard({
                 </div>
                 <div className="space-y-1">
                   <div className={LABEL_ROW_CLASS}>
+                    <label className={LABEL_CLASS}>{t("Yak Alert Token")}</label>
+                  </div>
+                  <Input
+                    value={form.yakAlertToken}
+                    onChange={(e) => patch({ yakAlertToken: e.target.value })}
+                    placeholder={t("64 位十六进制普通 APNs token")}
+                    className="font-mono"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <div className={LABEL_ROW_CLASS}>
                     <label className={LABEL_CLASS}>{t("Yak Push Secret")}</label>
                     {form.hasYakPushSecret && !form.clearYakPushSecret ? (
                       <button
@@ -813,13 +835,13 @@ export function SIPGatewayCard({
                     ]}
                   />
                 </div>
-                <div className="space-y-1">
+                <div className="space-y-1 md:col-span-2">
                   <div className={LABEL_ROW_CLASS}>
                     <label className={LABEL_CLASS}>{t("载荷加密（AES-256-GCM）")}</label>
                   </div>
                   <div className="flex h-8 items-center justify-between gap-3 rounded-lg border border-[#dcdfe6] bg-white px-3 dark:border-white/15 dark:bg-black/20">
                     <span className="truncate text-xs text-gray-600 dark:text-gray-300">
-                      {t("端到端加密推送主叫号码")}
+                      {t("端到端加密推送来电号码与短信内容")}
                     </span>
                     <Switch
                       checked={form.yakPushEncrypt}
@@ -956,6 +978,10 @@ export function SIPGatewayCard({
                   <div>
                     <strong>{t("直接拨号：")}</strong>
                     {t("注册成功后，直接在手机 SIP App 拨号盘输入对方手机号即可呼出；多卡设备可用「*1*手机号」「*2*手机号」指定第 N 张卡呼出。")}
+                  </div>
+                  <div>
+                    <strong>{t("短信收发：")}</strong>
+                    {t("在手机 SIP App 直接给对方手机号发消息即可通过 SIM 卡发送短信（多卡同样支持「*1*手机号」「*2*手机号」）；收到新短信时也会按发件人手机号实时推送到手机。")}
                   </div>
                 </>
               ) : (

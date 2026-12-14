@@ -442,6 +442,170 @@ func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"data": data})
 }
 
+// sendSMSDirect validates, rate-limits, sends, and records an outbound SMS without an HTTP response writer.
+func (s *Server) sendSMSDirect(ctx context.Context, deviceID, phone, body string) error {
+	if s == nil || s.devices == nil {
+		return errors.New("device manager is unavailable")
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return errors.New("a sending device is required")
+	}
+	if blocked, reason := device.BlockedSMSDestination(phone); blocked {
+		return errors.New(reason)
+	}
+	if _, err := device.PrepareSMSSubmitTPDUs(phone, body); err != nil {
+		return err
+	}
+	config, err := s.store.Device(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+	entry, physicalID, present := s.physicalForConfig(config)
+	limit := developer.SMSHourlyLimit(ctx, s.store)
+	reservation, err := s.store.ReserveSMSSend(ctx, deviceID, limit, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if !reservation.Allowed {
+		return fmt.Errorf("global SMS limit reached (%d/hour)", reservation.Limit)
+	}
+
+	if config.VoWiFiEnabled && s.vowifi != nil {
+		state, stateErr := s.vowifi.State(deviceID)
+		sender, canSendIMS := s.vowifi.(imsSMSController)
+		if stateErr == nil && state.IMSReady && state.SMSReady && canSendIMS {
+			result, sendErr := sender.SendSMS(ctx, deviceID, vowifi.SMSSubmitRequest{
+				Recipient: phone,
+				Text:      body,
+			})
+			if sendErr == nil || result.PartsAttempted > 0 || !errors.Is(sendErr, vowifi.ErrSMSNotReady) {
+				if sendErr != nil && result.PartsAttempted == 0 {
+					return sendErr
+				}
+				extra, _ := json.Marshal(map[string]any{
+					"transport":          "ims",
+					"encoding":           result.Encoding,
+					"parts_total":        result.PartsTotal,
+					"parts_attempted":    result.PartsAttempted,
+					"parts_accepted":     result.PartsAccepted,
+					"all_parts_accepted": result.AllPartsAccepted,
+					"concat_reference":   result.ConcatReference,
+					"part_results":       result.PartResults,
+					"delivery_confirmed": result.DeliveryConfirmed,
+					"submission_status":  result.SubmissionStatus,
+				})
+				identity := smsIdentityFromSnapshot(entry.Snapshot)
+				identity.ICCID = firstNonEmpty(strings.TrimSpace(state.ICCID), identity.ICCID)
+				identity.IMSI = firstNonEmpty(strings.TrimSpace(state.IMSI), identity.IMSI)
+				modemIMEI := firstNonEmpty(
+					snapshotString(entry.Snapshot, func(snapshot *device.Snapshot) string { return snapshot.IMEI }),
+					config.ModemIMEI,
+				)
+				if _, saveErr := s.store.SaveSMSMessage(ctx, store.SMSMessage{
+					MessageID:     fmt.Sprintf("ims-submit:%s:%d", firstNonEmpty(modemIMEI, deviceID), result.SubmittedAt.UnixNano()),
+					DeviceID:      deviceID,
+					ModemIMEI:     modemIMEI,
+					ICCID:         identity.ICCID,
+					IMSI:          identity.IMSI,
+					LocalPhone:    s.smsLocalPhone(ctx, deviceID, identity, entry.Snapshot),
+					Peer:          result.To,
+					Direction:     "outbound",
+					Body:          body,
+					Timestamp:     result.SubmittedAt,
+					Status:        result.SubmissionStatus,
+					Source:        "ims",
+					PartsTotal:    result.PartsTotal,
+					DeliveryState: imsSMSDeliveryState(result),
+					Read:          true,
+					Extra:         extra,
+				}); saveErr != nil {
+					return saveErr
+				}
+				if sendErr != nil {
+					return sendErr
+				}
+				if !result.AllPartsAccepted {
+					return errors.New("IMS did not confirm acceptance of every SMS part")
+				}
+				s.logger.Info("IMS SMS submission accepted (SIP gateway)",
+					"category", "sms", "event", "sms.submission",
+					"device_id", deviceID, "peer", result.To, "transport", "ims",
+					"parts", result.PartsAccepted,
+				)
+				return nil
+			}
+		}
+	}
+
+	if !present {
+		return errors.New("physical device is not connected")
+	}
+	result, sendErr := s.devices.SendSMS(ctx, physicalID, phone, body)
+	if sendErr != nil && result.PartsAttempted == 0 {
+		return sendErr
+	}
+	identity := smsIdentityFromSnapshot(entry.Snapshot)
+	modemIMEI := firstNonEmpty(
+		snapshotString(entry.Snapshot, func(snapshot *device.Snapshot) string { return snapshot.IMEI }),
+		config.ModemIMEI,
+	)
+	extra, _ := json.Marshal(map[string]any{
+		"encoding":             result.Encoding,
+		"message_reference":    result.MessageReference,
+		"reference_known":      result.ReferenceKnown,
+		"accepted_by_modem":    result.AcceptedByModem,
+		"delivery_confirmed":   result.DeliveryConfirmed,
+		"submission_status":    result.SubmissionStatus,
+		"modem_final":          result.ModemFinal,
+		"modem_evidence_count": len(result.ModemEvidence),
+		"parts_total":          result.PartsTotal,
+		"parts_attempted":      result.PartsAttempted,
+		"parts_accepted":       result.PartsAccepted,
+		"all_parts_accepted":   result.AllPartsAccepted,
+		"concat_reference":     result.ConcatReference,
+		"part_results":         result.PartResults,
+	})
+	messageID := fmt.Sprintf(
+		"at-submit:%s:%d:%d",
+		firstNonEmpty(modemIMEI, deviceID),
+		result.MessageReference,
+		result.SubmittedAt.UnixNano(),
+	)
+	if _, saveErr := s.store.SaveSMSMessage(ctx, store.SMSMessage{
+		MessageID:     messageID,
+		DeviceID:      deviceID,
+		ModemIMEI:     modemIMEI,
+		ICCID:         identity.ICCID,
+		IMSI:          identity.IMSI,
+		LocalPhone:    s.smsLocalPhone(ctx, deviceID, identity, entry.Snapshot),
+		Peer:          result.To,
+		Direction:     "outbound",
+		Body:          body,
+		Timestamp:     result.SubmittedAt,
+		Status:        result.SubmissionStatus,
+		Source:        "cellular_at",
+		PartsTotal:    result.PartsTotal,
+		DeliveryState: result.DeliveryStatus,
+		Read:          true,
+		Extra:         extra,
+	}); saveErr != nil {
+		return saveErr
+	}
+	if sendErr != nil {
+		return sendErr
+	}
+	if !result.AllPartsAccepted {
+		return errors.New("modem did not confirm acceptance of every SMS part")
+	}
+	s.logger.Info("SMS submission accepted (SIP gateway)",
+		"category", "sms", "event", "sms.submission",
+		"device_id", deviceID, "peer", result.To, "transport", "cellular_at",
+		"parts", result.PartsAccepted,
+	)
+	return nil
+}
+
 func (s *Server) writeIMSSMSSendResult(
 	w http.ResponseWriter,
 	r *http.Request,

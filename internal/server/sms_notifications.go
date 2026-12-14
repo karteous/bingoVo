@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"vocat/internal/sipgateway"
 	"vocat/internal/smsdecode"
 	"vocat/internal/store"
 )
@@ -148,6 +149,49 @@ func (s *Server) StartSMSNotificationDispatchers(ctx context.Context) {
 	for _, channel := range smsOnlyNotificationChannels {
 		channel := channel
 		go s.runSMSNotificationChannel(ctx, channel)
+	}
+	go s.runSIPGatewaySMSForwarder(ctx)
+}
+
+func (s *Server) runSIPGatewaySMSForwarder(ctx context.Context) {
+	state := &smsNotificationCursor{}
+	for ctx.Err() == nil {
+		inserted := s.store.SMSInserted()
+		s.deliverSIPGatewaySMSOnce(ctx, state)
+		if !waitSMSInserted(ctx, smsNotificationPollInterval, inserted) {
+			return
+		}
+	}
+}
+
+func (s *Server) deliverSIPGatewaySMSOnce(ctx context.Context, state *smsNotificationCursor) {
+	if !state.initialized {
+		state.id, state.initialized = s.store.StartupSMSMessageID(), true
+	}
+	if s.sipGateway == nil || !s.sipGateway.ShouldForwardSMS() {
+		if newest, err := s.store.LatestSMSMessageID(ctx); err == nil {
+			state.id = newest
+		}
+		return
+	}
+	messages, err := s.store.ListInboundSMSAfterID(ctx, state.id, 100)
+	if err != nil {
+		return
+	}
+	for _, msg := range messages {
+		if !smsMessageReadyToNotify(msg) {
+			state.id = msg.ID
+			continue
+		}
+		notification := s.newSMSNotification(ctx, msg)
+		s.sipGateway.HandleIncomingSMS(sipgateway.IncomingSMS{
+			DeviceID:    notification.DeviceID,
+			DeviceLabel: notification.DeviceLabel,
+			Sender:      msg.Peer,
+			Body:        notification.Content,
+			Timestamp:   msg.Timestamp,
+		})
+		state.id = msg.ID
 	}
 }
 

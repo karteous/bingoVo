@@ -274,3 +274,98 @@ func TestServerIncomingCallWakesOfflinePhoneViaYakPush(t *testing.T) {
 		t.Fatalf("expected exactly 1 APNs push, got %d", pushCalls.Load())
 	}
 }
+
+func TestYakPushSendIncomingMessage(t *testing.T) {
+	secret := make([]byte, 32)
+	for i := range secret {
+		secret[i] = byte(i + 11)
+	}
+	secretB64 := base64.StdEncoding.EncodeToString(secret)
+	alertToken := strings.Repeat("cd", 32)
+
+	var gotTopic, gotType, gotPath string
+	var gotBodies []string
+	apnsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTopic = r.Header.Get("apns-topic")
+		gotType = r.Header.Get("apns-push-type")
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBodies = append(gotBodies, string(b))
+		w.Header().Set("apns-id", "msg-apns-id-1")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apnsSrv.Close()
+
+	pusher := newYakAPNsPusher()
+	pusher.client = apnsSrv.Client()
+	pusher.baseURLOverride = apnsSrv.URL
+
+	// 1. Plaintext message push.
+	cfgPlain := Config{
+		Enabled:       true,
+		Mode:          ModeServer,
+		YakAlertToken: alertToken,
+		YakPushEnv:    "production",
+	}
+	apnsID, err := pusher.SendIncomingMessage(context.Background(), cfgPlain, "sip:10010@vocat", "10010", "话费余额 100 元")
+	if err != nil {
+		t.Fatalf("SendIncomingMessage plain: %v", err)
+	}
+	if apnsID != "msg-apns-id-1" || gotTopic != yakAlertTopic || gotType != "alert" || gotPath != "/3/device/"+alertToken {
+		t.Fatalf("unexpected APNs request metadata: id=%q topic=%q type=%q path=%q", apnsID, gotTopic, gotType, gotPath)
+	}
+	var plain yakMessagePayload
+	if err := json.Unmarshal([]byte(gotBodies[0]), &plain); err != nil {
+		t.Fatalf("unmarshal plain payload: %v", err)
+	}
+	if plain.Type != "message" || plain.CallerURI != "sip:10010@vocat" || plain.MessageBody != "话费余额 100 元" || plain.APS.Alert.Title != "10010" {
+		t.Fatalf("unexpected plain payload: %+v", plain)
+	}
+
+	// 2. Encrypted message push with long body truncation <= 4096 bytes.
+	cfgEnc := Config{
+		Enabled:        true,
+		Mode:           ModeServer,
+		YakAlertToken:  alertToken,
+		YakPushSecret:  secretB64,
+		YakPushEnv:     "production",
+		YakPushEncrypt: true,
+	}
+	longBody := strings.Repeat("长短信内容", 900)
+	if _, err := pusher.SendIncomingMessage(context.Background(), cfgEnc, "sip:+8613800138000@vocat", "+8613800138000", longBody); err != nil {
+		t.Fatalf("SendIncomingMessage encrypted: %v", err)
+	}
+	if len(gotBodies[1]) > 4096 {
+		t.Fatalf("expected encrypted payload <= 4096 bytes, got %d", len(gotBodies[1]))
+	}
+	var env yakEncryptedEnvelope
+	if err := json.Unmarshal([]byte(gotBodies[1]), &env); err != nil {
+		t.Fatalf("unmarshal encrypted envelope: %v", err)
+	}
+	if env.Algorithm != "A256GCM" || env.Kind != "message" || env.Version != 1 {
+		t.Fatalf("unexpected encrypted envelope: %+v", env)
+	}
+	combined, err := base64.StdEncoding.DecodeString(env.Ciphertext)
+	if err != nil {
+		t.Fatalf("decode ciphertext: %v", err)
+	}
+	block, _ := aes.NewCipher(deriveYakEncryptionKey(secret))
+	gcm, _ := cipher.NewGCM(block)
+	aad := []byte(yakEncryptionLabel + "|message|" + yakAlertTopic)
+	pt, err := gcm.Open(nil, combined[:gcm.NonceSize()], combined[gcm.NonceSize():], aad)
+	if err != nil {
+		t.Fatalf("decrypt message payload failed: %v", err)
+	}
+	var decrypted struct {
+		Type       string `json:"type"`
+		CallerURI  string `json:"caller_uri"`
+		CallerName string `json:"caller_name"`
+		Body       string `json:"message_body"`
+	}
+	if err := json.Unmarshal(pt, &decrypted); err != nil {
+		t.Fatalf("unmarshal decrypted message: %v", err)
+	}
+	if decrypted.Type != "message" || decrypted.CallerURI != "sip:+8613800138000@vocat" || !strings.HasSuffix(decrypted.Body, "…") {
+		t.Fatalf("unexpected decrypted message: %+v", decrypted)
+	}
+}

@@ -74,6 +74,7 @@ func (s *Server) handleSIPGatewaySettings(w http.ResponseWriter, r *http.Request
 			RTPPortMax         int      `json:"rtp_port_max"`
 			RegisterExpires    int      `json:"register_expires"`
 			YakPushToken       string   `json:"yak_push_token"`
+			YakAlertToken      string   `json:"yak_alert_token"`
 			YakPushSecret      *string  `json:"yak_push_secret"`
 			ClearYakPushSecret bool     `json:"clear_yak_push_secret"`
 			YakPushEnv         string   `json:"yak_push_env"`
@@ -147,6 +148,7 @@ func (s *Server) handleSIPGatewaySettings(w http.ResponseWriter, r *http.Request
 			RTPPortMax:         request.RTPPortMax,
 			RegisterExpires:    request.RegisterExpires,
 			YakPushToken:       request.YakPushToken,
+			YakAlertToken:      request.YakAlertToken,
 			YakPushEnv:         request.YakPushEnv,
 			YakPushEncrypt:     yakEncrypt,
 		}
@@ -214,6 +216,7 @@ func sipGatewaySettingsPayload(cfg sipgateway.Config, hasPassword bool, status s
 			"rtp_port_max":         cfg.RTPPortMax,
 			"register_expires":     cfg.RegisterExpires,
 			"yak_push_token":       cfg.YakPushToken,
+			"yak_alert_token":      cfg.YakAlertToken,
 			"yak_push_env":         cfg.YakPushEnv,
 			"yak_push_encrypt":     cfg.YakPushEncrypt,
 			"has_yak_push_secret":  cfg.YakPushSecret != "",
@@ -473,6 +476,13 @@ func (b *serverSIPBackend) SendDTMF(ctx context.Context, deviceID, transport, ca
 	}
 	_, err = b.s.devices.ExecuteAT(ctx, physicalID, `AT+VTS="`+string(digit)+`"`)
 	return err
+}
+
+func (b *serverSIPBackend) SendSMS(ctx context.Context, deviceID, phone, body string) error {
+	if b.s == nil {
+		return errors.New("server unavailable")
+	}
+	return b.s.sendSMSDirect(ctx, deviceID, phone, body)
 }
 
 func (b *serverSIPBackend) IsCallAlive(ctx context.Context, deviceID, transport, callID string) (bool, string) {

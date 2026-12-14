@@ -1670,5 +1670,12 @@ export const EN_DICT: Record<string, string> = {
   "载荷加密（AES-256-GCM）": "Payload Encryption (AES-256-GCM)",
   "端到端加密推送主叫号码": "End-to-end encrypt caller ID",
   "开启后，在 VoCat 网页端点击拨号时同步呼叫手机 SIP 客户端接听语音。": "When enabled, dialing from the VoCat web UI also rings your mobile SIP client to bridge audio.",
+  "YakPhone 自建推送（APNs 来电与短信，选填）": "YakPhone Direct APNs Push (Calls & SMS, Optional)",
+  "直连 Apple APNs 唤醒后台/锁屏中的 YakPhone 并推送短信，无需中继服务器或 Pro 订阅。": "Send VoIP call wakeups and SMS alerts directly via Apple APNs to YakPhone without any relay.",
+  "Yak Alert Token": "Yak Alert Token",
+  "64 位十六进制普通 APNs token": "64-char hex regular APNs token",
+  "端到端加密推送来电号码与短信内容": "End-to-end encrypt caller ID and SMS content",
+  "短信收发：": "SMS messaging:",
+  "在手机 SIP App 直接给对方手机号发消息即可通过 SIM 卡发送短信（多卡同样支持「*1*手机号」「*2*手机号」）；收到新短信时也会按发件人手机号实时推送到手机。": "Send a SIP message directly to a phone number to dispatch an SMS via SIM (or *1*number / *2*number for multi-SIM); incoming SMS are also pushed to your phone by sender number.",
 
 };

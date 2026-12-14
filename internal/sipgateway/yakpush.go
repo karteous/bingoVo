@@ -32,6 +32,7 @@ const (
 	yakPublicKeyID          = "D45ZP4AP64"
 	yakPublicTeamID         = "FRDAJWDA2A"
 	yakVoIPTopic            = "com.yakteam.phone.voip"
+	yakAlertTopic           = "com.yakteam.phone"
 	yakEncryptionLabel      = "yakphone-push/aes-256-gcm/v1"
 	yakJWTCacheTTL          = 45 * time.Minute
 	yakPublicAPNsPrivateKey = `-----BEGIN PRIVATE KEY-----
@@ -126,6 +127,25 @@ type yakEncryptedEnvelope struct {
 	Algorithm  string          `json:"yak_algorithm"`
 	Kind       string          `json:"yak_kind"`
 	Version    int             `json:"yak_version"`
+}
+
+type yakMessageAlert struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+type yakMessageAPS struct {
+	Alert            yakMessageAlert `json:"alert"`
+	Sound            string          `json:"sound"`
+	ContentAvailable int             `json:"content-available"`
+}
+
+type yakMessagePayload struct {
+	APS         yakMessageAPS `json:"aps"`
+	Type        string        `json:"type"`
+	CallerURI   string        `json:"caller_uri"`
+	CallerName  string        `json:"caller_name"`
+	MessageBody string        `json:"message_body"`
 }
 
 type yakAPNsPusher struct {
@@ -303,6 +323,129 @@ func encryptYakCallPayload(secret []byte, plaintext []byte) ([]byte, error) {
 	})
 }
 
+func buildYakMessagePlainPayload(senderURI, senderName, body string) ([]byte, error) {
+	if senderURI == "" || len(senderURI) > 1024 || !utf8.ValidString(senderURI) {
+		return nil, errors.New("sender_uri must be non-empty UTF-8 text of at most 1024 bytes")
+	}
+	if len(senderName) > 256 || !utf8.ValidString(senderName) {
+		return nil, errors.New("sender_name must be valid UTF-8 text of at most 256 bytes")
+	}
+	if body == "" || !utf8.ValidString(body) {
+		return nil, errors.New("message body must be non-empty UTF-8 text")
+	}
+	title := senderName
+	if title == "" {
+		title = senderURI
+	}
+	return json.Marshal(yakMessagePayload{
+		APS: yakMessageAPS{
+			Alert: yakMessageAlert{
+				Title: title,
+				Body:  body,
+			},
+			Sound:            "default",
+			ContentAvailable: 1,
+		},
+		Type:        "message",
+		CallerURI:   senderURI,
+		CallerName:  senderName,
+		MessageBody: body,
+	})
+}
+
+func encryptYakMessagePayload(secret []byte, senderURI, senderName, body string, now time.Time) ([]byte, error) {
+	if senderURI == "" || len(senderURI) > 1024 || !utf8.ValidString(senderURI) {
+		return nil, errors.New("sender_uri must be non-empty UTF-8 text of at most 1024 bytes")
+	}
+	if len(senderName) > 256 || !utf8.ValidString(senderName) {
+		return nil, errors.New("sender_name must be valid UTF-8 text of at most 256 bytes")
+	}
+	if body == "" || !utf8.ValidString(body) {
+		return nil, errors.New("message body must be non-empty UTF-8 text")
+	}
+	plaintext, err := json.Marshal(struct {
+		Version    int    `json:"version"`
+		Timestamp  int64  `json:"timestamp"`
+		Nonce      string `json:"nonce"`
+		Type       string `json:"type"`
+		CallerURI  string `json:"caller_uri"`
+		CallerName string `json:"caller_name"`
+		Body       string `json:"message_body"`
+	}{
+		Version:    1,
+		Timestamp:  now.Unix(),
+		Nonce:      newUUIDv4(),
+		Type:       "message",
+		CallerURI:  senderURI,
+		CallerName: senderName,
+		Body:       body,
+	})
+	if err != nil {
+		return nil, err
+	}
+	key := deriveYakEncryptionKey(secret)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	aad := []byte(yakEncryptionLabel + "|message|" + yakAlertTopic)
+	combined := gcm.Seal(nonce, nonce, plaintext, aad)
+	return json.Marshal(yakEncryptedEnvelope{
+		APS:        json.RawMessage(`{"alert":{"title":"YakPhone","loc-key":"push.direct.encrypted_message"},"sound":"default","content-available":1,"mutable-content":1}`),
+		Ciphertext: base64.StdEncoding.EncodeToString(combined),
+		Algorithm:  "A256GCM",
+		Kind:       "message",
+		Version:    1,
+	})
+}
+
+func encodeYakMessageWithLimit(cfg Config, secret []byte, senderURI, senderName, body string, now time.Time) ([]byte, error) {
+	encode := func(b string) ([]byte, error) {
+		if cfg.YakPushEncrypt {
+			return encryptYakMessagePayload(secret, senderURI, senderName, b, now)
+		}
+		return buildYakMessagePlainPayload(senderURI, senderName, b)
+	}
+
+	encoded, err := encode(body)
+	if err != nil {
+		return nil, err
+	}
+	if len(encoded) <= 4096 {
+		return encoded, nil
+	}
+
+	runes := []rune(body)
+	lo, hi := 1, len(runes)
+	var best []byte
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		candidate := string(runes[:mid]) + "…"
+		enc, encErr := encode(candidate)
+		if encErr != nil {
+			return nil, encErr
+		}
+		if len(enc) <= 4096 {
+			best = enc
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if len(best) == 0 {
+		return nil, errors.New("YakPhone message push payload exceeds 4096 bytes")
+	}
+	return best, nil
+}
+
 func (p *yakAPNsPusher) SendIncomingCall(ctx context.Context, cfg Config, callerURI, callerName, callID string) (string, error) {
 	if !cfg.HasYakPush() {
 		return "", errors.New("YakPhone push is not configured")
@@ -392,12 +535,90 @@ func (p *yakAPNsPusher) SendIncomingCall(ctx context.Context, cfg Config, caller
 	return respAPNsID, nil
 }
 
+func (p *yakAPNsPusher) SendIncomingMessage(ctx context.Context, cfg Config, senderURI, senderName, body string) (string, error) {
+	if !cfg.HasYakAlertPush() {
+		return "", errors.New("YakPhone alert push is not configured")
+	}
+	if strings.TrimSpace(body) == "" {
+		return "", errors.New("message body is required")
+	}
+	var secret []byte
+	if cfg.YakPushEncrypt {
+		decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(cfg.YakPushSecret))
+		if err != nil || len(decoded) != 32 {
+			return "", errors.New("YakPhone push_secret must be valid Base64 encoding 32 bytes")
+		}
+		secret = decoded
+	}
+
+	encoded, err := encodeYakMessageWithLimit(cfg, secret, senderURI, senderName, body, time.Now())
+	if err != nil {
+		return "", err
+	}
+
+	client, err := p.ensureClient()
+	if err != nil {
+		return "", err
+	}
+	jwt, err := p.providerJWT(time.Now())
+	if err != nil {
+		return "", err
+	}
+
+	host := "https://api.push.apple.com"
+	if strings.EqualFold(cfg.YakPushEnv, "development") {
+		host = "https://api.sandbox.push.apple.com"
+	}
+	if p.baseURLOverride != "" {
+		host = strings.TrimRight(p.baseURLOverride, "/")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, host+"/3/device/"+cfg.YakAlertToken, bytes.NewReader(encoded))
+	if err != nil {
+		return "", redactYakPushError(err, cfg, jwt)
+	}
+	apnsID := newUUIDv4()
+	req.Header.Set("authorization", "bearer "+jwt)
+	req.Header.Set("apns-topic", yakAlertTopic)
+	req.Header.Set("apns-push-type", "alert")
+	req.Header.Set("apns-priority", "10")
+	req.Header.Set("apns-id", apnsID)
+	req.Header.Set("content-type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return "", fmt.Errorf("APNs POST %s: %w", host, redactYakPushError(err, cfg, jwt))
+	}
+	defer resp.Body.Close()
+
+	respAPNsID := resp.Header.Get("apns-id")
+	if respAPNsID == "" {
+		respAPNsID = apnsID
+	}
+	if resp.StatusCode != http.StatusOK {
+		var detail struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&detail)
+		reason := detail.Reason
+		if reason == "" {
+			reason = resp.Status
+		}
+		return respAPNsID, fmt.Errorf("APNs rejected push (%d): %s", resp.StatusCode, reason)
+	}
+	return respAPNsID, nil
+}
+
 func redactYakPushError(err error, cfg Config, jwt string) error {
 	if err == nil {
 		return nil
 	}
 	msg := err.Error()
-	for _, s := range []string{cfg.YakPushToken, cfg.YakPushSecret, jwt} {
+	for _, s := range []string{cfg.YakPushToken, cfg.YakAlertToken, cfg.YakPushSecret, jwt} {
 		if s != "" {
 			msg = strings.ReplaceAll(msg, s, "<redacted>")
 		}

@@ -467,3 +467,243 @@ func TestServerIncomingCallPushToRegisteredClient(t *testing.T) {
 		t.Fatalf("expected 200 OK for BYE, got %+v err=%v", rBye, err)
 	}
 }
+
+func TestServerDirectSMSSendAndDedup(t *testing.T) {
+	port := reserveFreeLoopbackPort(t)
+	backend := &mockBackend{
+		devices: []DeviceBrief{
+			{ID: "dev1", Name: "SIM1", Online: true, Transport: "cellular"},
+			{ID: "dev2", Name: "SIM2", Online: true, Transport: "cellular"},
+		},
+	}
+	gw := New(backend, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gw.Start(ctx)
+
+	gw.ApplyConfig(Config{
+		Enabled:       true,
+		Mode:          ModeServer,
+		ListenAddress: "127.0.0.1",
+		Network:       "ipv4",
+		Port:          port,
+		Domain:        "vocat",
+		Username:      "1000",
+		Password:      "pw123",
+	})
+	waitGatewayState(t, gw, "connecting", 3*time.Second)
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial server tcp: %v", err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+
+	// Authenticate via REGISTER first.
+	regURI := "sip:vocat"
+	_, _ = conn.Write(buildSIPRequest("REGISTER", regURI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:48001;branch=z9hG4bKsmsreg1",
+		"Max-Forwards: 70",
+		"From: <sip:1000@vocat>;tag=s1",
+		"To: <sip:1000@vocat>",
+		"Call-ID: sms-reg-1",
+		"CSeq: 1 REGISTER",
+		"Contact: <sip:1000@127.0.0.1:48001;transport=tcp>",
+	}, nil))
+	r401, err := readSIPMessage(br)
+	if err != nil || r401.StatusCode != 401 {
+		t.Fatalf("expected 401, got %+v err=%v", r401, err)
+	}
+	ch, _ := selectDigestChallenge(r401)
+	auth := buildDigestAuthorizationHeader(ch, "1000", "pw123", "REGISTER", regURI, "sc1", 1)
+	_, _ = conn.Write(buildSIPRequest("REGISTER", regURI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:48001;branch=z9hG4bKsmsreg2",
+		"Max-Forwards: 70",
+		"From: <sip:1000@vocat>;tag=s1",
+		"To: <sip:1000@vocat>",
+		"Call-ID: sms-reg-1",
+		"CSeq: 2 REGISTER",
+		"Contact: <sip:1000@127.0.0.1:48001;transport=tcp>",
+		auth,
+	}, nil))
+	r200, err := readSIPMessage(br)
+	if err != nil || r200.StatusCode != 200 {
+		t.Fatalf("expected 200 OK, got %+v err=%v", r200, err)
+	}
+
+	// 1. Send MESSAGE directly to 10010.
+	msg1URI := "sip:10010@vocat"
+	msg1Auth := buildDigestAuthorizationHeader(ch, "1000", "pw123", "MESSAGE", msg1URI, "sc2", 2)
+	msg1Bytes := buildSIPRequest("MESSAGE", msg1URI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:48001;branch=z9hG4bKsmsmsg1",
+		"Max-Forwards: 70",
+		"From: <sip:1000@vocat>;tag=m1",
+		"To: <sip:10010@vocat>",
+		"Call-ID: sms-out-1",
+		"CSeq: 1 MESSAGE",
+		"Content-Type: text/plain; charset=utf-8",
+		msg1Auth,
+	}, []byte("查询余额"))
+	if _, err := conn.Write(msg1Bytes); err != nil {
+		t.Fatalf("write msg1: %v", err)
+	}
+	resp1, err := readSIPMessage(br)
+	if err != nil || resp1.StatusCode != 200 {
+		t.Fatalf("expected 200 OK for msg1, got %+v err=%v", resp1, err)
+	}
+
+	// Retransmit exact same transaction -> 200 OK without duplicate SendSMS.
+	if _, err := conn.Write(msg1Bytes); err != nil {
+		t.Fatalf("write msg1 dup: %v", err)
+	}
+	resp1Dup, err := readSIPMessage(br)
+	if err != nil || resp1Dup.StatusCode != 200 {
+		t.Fatalf("expected 200 OK for msg1 dup, got %+v err=%v", resp1Dup, err)
+	}
+
+	// 2. Send MESSAGE with *2*%2B8613800138000 (card 2, URL-encoded '+').
+	msg2URI := "sip:*2*%2B8613800138000@vocat"
+	msg2Auth := buildDigestAuthorizationHeader(ch, "1000", "pw123", "MESSAGE", msg2URI, "sc3", 3)
+	if _, err := conn.Write(buildSIPRequest("MESSAGE", msg2URI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:48001;branch=z9hG4bKsmsmsg2",
+		"Max-Forwards: 70",
+		"From: <sip:1000@vocat>;tag=m2",
+		"To: <sip:*2*%2B8613800138000@vocat>",
+		"Call-ID: sms-out-2",
+		"CSeq: 1 MESSAGE",
+		"Content-Type: text/plain",
+		msg2Auth,
+	}, []byte("hello from sim2"))); err != nil {
+		t.Fatalf("write msg2: %v", err)
+	}
+	resp2, err := readSIPMessage(br)
+	if err != nil || resp2.StatusCode != 200 {
+		t.Fatalf("expected 200 OK for msg2, got %+v err=%v", resp2, err)
+	}
+
+	// 3. iscomposing typing indicator -> 200 OK, no SMS sent.
+	if _, err := conn.Write(buildSIPRequest("MESSAGE", msg1URI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:48001;branch=z9hG4bKsmscomp",
+		"Max-Forwards: 70",
+		"From: <sip:1000@vocat>;tag=m3",
+		"To: <sip:10010@vocat>",
+		"Call-ID: sms-out-3",
+		"CSeq: 1 MESSAGE",
+		"Content-Type: application/im-iscomposing+xml",
+		msg1Auth,
+	}, []byte("<isComposing><state>active</state></isComposing>"))); err != nil {
+		t.Fatalf("write iscomposing: %v", err)
+	}
+	resp3, err := readSIPMessage(br)
+	if err != nil || resp3.StatusCode != 200 {
+		t.Fatalf("expected 200 OK for iscomposing, got %+v err=%v", resp3, err)
+	}
+
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if len(backend.sentSMS) != 2 {
+		t.Fatalf("expected 2 sent SMS, got %+v", backend.sentSMS)
+	}
+	if backend.sentSMS[0].deviceID != "dev1" || backend.sentSMS[0].phone != "10010" || backend.sentSMS[0].body != "查询余额" {
+		t.Fatalf("unexpected first SMS: %+v", backend.sentSMS[0])
+	}
+	if backend.sentSMS[1].deviceID != "dev2" || backend.sentSMS[1].phone != "+8613800138000" || backend.sentSMS[1].body != "hello from sim2" {
+		t.Fatalf("unexpected second SMS: %+v", backend.sentSMS[1])
+	}
+}
+
+func TestServerIncomingSMSDeliveryAndQueue(t *testing.T) {
+	port := reserveFreeLoopbackPort(t)
+	backend := &mockBackend{
+		devices: []DeviceBrief{{ID: "dev1", Name: "SIM1", Online: true, Transport: "cellular"}},
+	}
+	gw := New(backend, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gw.Start(ctx)
+
+	gw.ApplyConfig(Config{
+		Enabled:       true,
+		Mode:          ModeServer,
+		ListenAddress: "127.0.0.1",
+		Network:       "ipv4",
+		Port:          port,
+		Domain:        "vocat",
+		Username:      "1000",
+		Password:      "pw123",
+	})
+	waitGatewayState(t, gw, "connecting", 3*time.Second)
+
+	// 1. Offline client without alert_token -> queued until client registers.
+	gw.HandleIncomingSMS(IncomingSMS{
+		DeviceID: "dev1",
+		Sender:   "+8613800138000",
+		Body:     "离线短信测试",
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial server tcp: %v", err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+
+	regURI := "sip:vocat"
+	_, _ = conn.Write(buildSIPRequest("REGISTER", regURI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:49001;branch=z9hG4bKinc1",
+		"Max-Forwards: 70",
+		"From: <sip:1000@vocat>;tag=r1",
+		"To: <sip:1000@vocat>",
+		"Call-ID: inc-sms-reg-1",
+		"CSeq: 1 REGISTER",
+		"Contact: <sip:1000@127.0.0.1:49001;transport=tcp>",
+	}, nil))
+	r401, err := readSIPMessage(br)
+	if err != nil || r401.StatusCode != 401 {
+		t.Fatalf("expected 401, got %+v err=%v", r401, err)
+	}
+	ch, _ := selectDigestChallenge(r401)
+	auth := buildDigestAuthorizationHeader(ch, "1000", "pw123", "REGISTER", regURI, "rc1", 1)
+	_, _ = conn.Write(buildSIPRequest("REGISTER", regURI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:49001;branch=z9hG4bKinc2",
+		"Max-Forwards: 70",
+		"From: <sip:1000@vocat>;tag=r1",
+		"To: <sip:1000@vocat>",
+		"Call-ID: inc-sms-reg-1",
+		"CSeq: 2 REGISTER",
+		"Contact: <sip:1000@127.0.0.1:49001;transport=tcp>",
+		auth,
+	}, nil))
+	r200, err := readSIPMessage(br)
+	if err != nil || r200.StatusCode != 200 {
+		t.Fatalf("expected 200 OK, got %+v err=%v", r200, err)
+	}
+	waitGatewayState(t, gw, "registered", 2*time.Second)
+
+	// Queued SMS should arrive immediately after registration.
+	queuedMsg, err := readSIPMessage(br)
+	if err != nil || queuedMsg.Method != "MESSAGE" {
+		t.Fatalf("expected queued SIP MESSAGE, got %+v err=%v", queuedMsg, err)
+	}
+	if !strings.Contains(queuedMsg.value("From"), "sip:+8613800138000@vocat") || string(queuedMsg.Body) != "离线短信测试" {
+		t.Fatalf("unexpected queued MESSAGE: from=%q body=%q", queuedMsg.value("From"), string(queuedMsg.Body))
+	}
+	_, _ = conn.Write(buildSIPResponse(queuedMsg, 200, "OK", "phone1", nil, nil))
+
+	// 2. Online client -> delivered immediately.
+	gw.HandleIncomingSMS(IncomingSMS{
+		DeviceID: "dev1",
+		Sender:   "10010",
+		Body:     "在线短信测试",
+	})
+	liveMsg, err := readSIPMessage(br)
+	if err != nil || liveMsg.Method != "MESSAGE" {
+		t.Fatalf("expected live SIP MESSAGE, got %+v err=%v", liveMsg, err)
+	}
+	if !strings.Contains(liveMsg.value("From"), "sip:10010@vocat") || string(liveMsg.Body) != "在线短信测试" {
+		t.Fatalf("unexpected live MESSAGE: from=%q body=%q", liveMsg.value("From"), string(liveMsg.Body))
+	}
+	_, _ = conn.Write(buildSIPResponse(liveMsg, 200, "OK", "phone1", nil, nil))
+}

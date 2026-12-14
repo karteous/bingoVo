@@ -208,10 +208,18 @@ func (m *mockCallMedia) Close() error {
 	return nil
 }
 
+type mockSentSMS struct {
+	deviceID string
+	phone    string
+	body     string
+}
+
 type mockBackend struct {
 	mu         sync.Mutex
 	devices    []DeviceBrief
 	dialed     []string
+	sentSMS    []mockSentSMS
+	sendSMSErr error
 	answered   bool
 	hungUp     bool
 	alive      bool
@@ -271,6 +279,20 @@ func (b *mockBackend) SendDTMF(_ context.Context, _, _, _ string, digit byte) er
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.dtmfDigits = append(b.dtmfDigits, digit)
+	return nil
+}
+
+func (b *mockBackend) SendSMS(_ context.Context, deviceID, phone, body string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sendSMSErr != nil {
+		return b.sendSMSErr
+	}
+	b.sentSMS = append(b.sentSMS, mockSentSMS{
+		deviceID: deviceID,
+		phone:    phone,
+		body:     body,
+	})
 	return nil
 }
 
