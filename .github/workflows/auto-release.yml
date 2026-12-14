@@ -1,11 +1,6 @@
 name: automatic release threshold
 
 on:
-  push:
-    branches: [master]
-  # Also retry an interrupted or failed release without another commit.
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:

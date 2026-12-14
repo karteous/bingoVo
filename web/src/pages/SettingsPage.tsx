@@ -759,16 +759,6 @@ export default function SettingsPage() {
 
   const onApplyUpdate = useCallback(async () => {
     if (!updateInfo) return;
-    if (updateInfo.isDocker) {
-      await confirmDialog(
-        lang === "zh"
-          ? "检测到当前系统运行在 Docker 环境下。不建议在容器内直接执行文件热替换，请拉取最新镜像（如 docker pull vocat:latest）并重启容器来完成升级！"
-          : "The system is running inside Docker. In-place binary replacement is not recommended; pull the latest image (e.g. docker pull vocat:latest) and restart the container to upgrade!",
-        t("环境警告"),
-        { confirmText: t("知道了"), type: "warning" },
-      );
-      return;
-    }
     const confirmed = await confirmDialog(
       <div>
         <div>
@@ -776,6 +766,13 @@ export default function SettingsPage() {
               ? `最新版本：${updateInfo.latestVersion}，确定要现在更新并重启服务吗？`
               : `Latest version: ${updateInfo.latestVersion}. Update and restart the service now?`}
           </div>
+        {updateInfo.isDocker ? (
+          <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+            {lang === "zh"
+              ? "将自动下载最新二进制到持久化数据卷并重启容器服务。"
+              : "The latest binary will be downloaded to the persistent volume and the container will restart."}
+          </div>
+        ) : null}
         {updateInfo.releaseNote ? (
           <pre className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-md bg-black/5 p-2 text-xs dark:bg-white/10">
             {updateInfo.releaseNote}
@@ -793,7 +790,7 @@ export default function SettingsPage() {
       window.setTimeout(() => {
         if (data?.reauthenticationRequired) window.location.replace("/login");
         else window.location.reload();
-      }, 1500);
+      }, 3500);
     } catch (e) {
       message.error(e instanceof Error ? e.message : t("应用更新失败"));
     } finally {

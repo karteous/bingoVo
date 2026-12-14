@@ -309,7 +309,21 @@ func backupAndReplace(target, tmp string) error {
 	return nil
 }
 
-// RestartService supports both systemd hosts and OpenWrt/procd routers.
+var (
+	exitProcess   = os.Exit
+	dockerEnvPath = "/.dockerenv"
+	dockerDataDir = "/opt/vocat/data"
+)
+
+// IsDockerContainer reports whether the current process is running inside a Docker container.
+func IsDockerContainer() bool {
+	if _, err := os.Stat(dockerEnvPath); err == nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("VOCAT_CONTAINER")), "docker")
+}
+
+// RestartService supports systemd hosts, OpenWrt/procd routers, and Docker containers.
 func RestartService(logger *slog.Logger) error {
 	if _, err := os.Stat("/etc/init.d/vocat"); err == nil {
 		cmd := exec.Command("/etc/init.d/vocat", "restart")
@@ -320,6 +334,13 @@ func RestartService(logger *slog.Logger) error {
 		return nil
 	}
 	if _, err := exec.LookPath("systemctl"); err != nil {
+		if IsDockerContainer() || os.Getpid() == 1 {
+			if logger != nil {
+				logger.Info("exiting container process to restart with updated binary")
+			}
+			exitProcess(0)
+			return nil
+		}
 		return fmt.Errorf("neither /etc/init.d/vocat nor systemctl is available")
 	}
 	unit := detectSystemdUnit(logger)
@@ -383,6 +404,14 @@ func systemdUnitFromCgroup(data string) string {
 // falling back to the running executable. This lets `vocat update` "just work"
 // on the standard systemd host without flags.
 func resolveDefaultTarget() string {
+	if configured := strings.TrimSpace(os.Getenv("VOCAT_UPDATE_TARGET")); configured != "" {
+		return configured
+	}
+	if IsDockerContainer() {
+		if info, err := os.Stat(dockerDataDir); err == nil && info.IsDir() {
+			return filepath.Join(dockerDataDir, "bin", "vocat")
+		}
+	}
 	const defaultPath = "/opt/vocat/bin/vocat"
 	if _, err := os.Stat(defaultPath); err == nil {
 		return defaultPath
@@ -429,7 +458,7 @@ Fetch the latest release from GitHub and replace this binary in place.
 Flags:
   --check            Report whether an update is available, then exit.
   --force            Reinstall even when already at the latest version.
-  --repo owner/name  GitHub repository (default: $VOCAT_REPO or MengMengCode/VoCat).
+  --repo owner/name  GitHub repository (default: $VOCAT_REPO or karteous/bingoVo).
   --target path      Binary to replace (default: /opt/vocat/bin/vocat if
                      present, otherwise the running executable).
   --token token      GitHub bearer token (default: $GITHUB_TOKEN).

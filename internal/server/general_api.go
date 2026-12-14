@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -412,10 +411,7 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func runningInDocker() bool {
-	if _, err := os.Stat("/.dockerenv"); err == nil {
-		return true
-	}
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("VOCAT_CONTAINER")), "docker")
+	return update.IsDockerContainer()
 }
 
 // handleUpdateApply applies an update from the configured trusted repository and revokes sessions before restarting.
@@ -430,10 +426,6 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 				"message": i18n.T("未配置受信任的软件更新源；未执行任何更新。"),
 			},
 		})
-		return
-	}
-	if runningInDocker() {
-		writeError(w, http.StatusConflict, "container_update_required", "pull the latest container image and recreate the container")
 		return
 	}
 	s.updateMu.Lock()

@@ -2,14 +2,37 @@ name: release-binaries
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - bingoVo
+    paths-ignore:
+      - "**.md"
   workflow_dispatch:
 
 permissions:
   contents: write
+  packages: write
+
+concurrency:
+  group: release-binaries-bingoVo
+  cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.calc.outputs.version }}
+      tag: ${{ steps.calc.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Compute next version (0.0.0 -> 0.0.99 -> 0.1.0)
+        id: calc
+        run: |
+          VERSION="$(git ls-remote --tags origin 'v*' | python3 scripts/next-version.py)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Next release version: v${VERSION}"
+
   web:
     runs-on: ubuntu-latest
     steps:
@@ -54,7 +77,7 @@ jobs:
         run: go test ./...
 
   binaries:
-    needs: [web, test]
+    needs: [version, web, test]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -105,10 +128,9 @@ jobs:
           GOARM: ${{ matrix.goarm }}
           CGO_ENABLED: "0"
           OUTPUT: dist/${{ matrix.filename }}
-          VERSION: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           mkdir -p dist
-          VERSION="${VERSION#v}"
           BUILD_TIME="$(git show -s --format=%cI HEAD)"
           go build -trimpath \
             -ldflags "-s -w -X vocat/internal/buildinfo.Version=${VERSION} -X vocat/internal/buildinfo.BuildTime=${BUILD_TIME}" \
@@ -132,11 +154,11 @@ jobs:
           retention-days: 1
 
   github-release:
-    if: github.ref_type == 'tag'
-    needs: binaries
+    needs: [version, binaries]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
       - name: Download binaries
         uses: actions/download-artifact@v7
@@ -147,14 +169,23 @@ jobs:
       - name: Generate checksums
         working-directory: dist
         run: sha256sum vocat-linux-* | sort > SHA256SUMS
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* \
+            gh release create "$TAG" dist/* \
               --repo "$GITHUB_REPOSITORY" \
-              --title "$GITHUB_REF_NAME" \
-              --generate-notes \
-              --verify-tag
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --generate-notes
           fi
+
+  docker:
+    needs: [version, github-release]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
