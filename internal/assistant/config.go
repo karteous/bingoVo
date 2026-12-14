@@ -1,6 +1,6 @@
 // Package assistant answers phone calls for the owner. A realtime speech
-// model (Qwen-Omni-Realtime on Alibaba Cloud Model Studio) talks with the
-// caller to find out who is calling and why; afterwards a text model turns
+// model (Google Gemini Live or Qwen-Omni-Realtime) talks with the caller
+// to find out who is calling and why; afterwards a text model turns
 // the conversation into a short note.
 package assistant
 
@@ -14,10 +14,23 @@ import (
 	"vocat/internal/classify"
 )
 
+// Supported realtime voice providers.
+const (
+	ProviderGemini = "gemini"
+	ProviderQwen   = "qwen"
+)
+
 // Defaults for a configuration that was never saved.
 const (
-	DefaultModel    = "qwen3.8-omni-flash-realtime"
-	DefaultVoice    = "Tina"
+	DefaultGeminiModel    = "gemini-4-live"
+	DefaultGeminiVoice    = "Kore"
+	DefaultGeminiEndpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+	DefaultQwenModel = "qwen3.8-omni-flash-realtime"
+	DefaultQwenVoice = "Tina"
+
+	DefaultModel    = DefaultGeminiModel
+	DefaultVoice    = DefaultGeminiVoice
 	DefaultGreeting = "喂，您好，请问是哪位呀？"
 	defaultDelay    = 10
 	defaultMaxSec   = 180
@@ -31,6 +44,7 @@ const (
 // Config is the assistant setup edited in the admin UI.
 type Config struct {
 	Enabled        bool     `json:"enabled"`
+	Provider       string   `json:"provider"`
 	RingDelaySec   int      `json:"ring_delay_sec"`
 	Greeting       string   `json:"greeting"`
 	Instructions   string   `json:"instructions"`
@@ -55,6 +69,9 @@ type Config struct {
 
 // Models lists the realtime speech models offered in the UI.
 var Models = []string{
+	"gemini-4-live",
+	"gemini-2.5-flash-native-audio-preview-09-2025",
+	"gemini-2.0-flash-live-001",
 	"qwen3.8-omni-flash-realtime",
 	"qwen3.5-omni-plus-realtime",
 	"qwen3.5-omni-flash-realtime",
@@ -95,10 +112,11 @@ func (c Config) turnDetection() map[string]any {
 // DefaultConfig is used until the user saves a configuration.
 func DefaultConfig() Config {
 	return Config{
+		Provider:       ProviderGemini,
 		RingDelaySec:   defaultDelay,
 		Greeting:       DefaultGreeting,
-		Model:          DefaultModel,
-		Voice:          DefaultVoice,
+		Model:          DefaultGeminiModel,
+		Voice:          DefaultGeminiVoice,
 		MaxDurationSec: defaultMaxSec,
 		SpeechRate:     defaultRate,
 		DailyLimit:     defaultDaily,
@@ -133,14 +151,32 @@ func (c Config) ShouldRecord(byAssistant bool) bool {
 // Normalize fills in defaults for empty fields.
 func (c *Config) Normalize() {
 	d := DefaultConfig()
+	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
+	if c.Provider == "" {
+		lowerModel := strings.ToLower(strings.TrimSpace(c.Model))
+		if lowerModel != "" && !strings.Contains(lowerModel, "gemini") &&
+			(strings.Contains(lowerModel, "omni") || strings.Contains(lowerModel, "realtime")) {
+			c.Provider = ProviderQwen
+		} else {
+			c.Provider = ProviderGemini
+		}
+	}
 	if strings.TrimSpace(c.Greeting) == "" {
 		c.Greeting = d.Greeting
 	}
 	if c.Model == "" {
-		c.Model = d.Model
+		if c.Provider == ProviderQwen {
+			c.Model = DefaultQwenModel
+		} else {
+			c.Model = DefaultGeminiModel
+		}
 	}
 	if c.Voice == "" {
-		c.Voice = d.Voice
+		if c.Provider == ProviderQwen {
+			c.Voice = DefaultQwenVoice
+		} else {
+			c.Voice = DefaultGeminiVoice
+		}
 	}
 	if c.MaxDurationSec == 0 {
 		c.MaxDurationSec = d.MaxDurationSec
@@ -200,11 +236,16 @@ func (c Config) Validate() error {
 	case len([]rune(c.Instructions)) > 2000:
 		return errors.New("补充说明不能超过 2000 字")
 	}
-	if strings.TrimSpace(c.Model) == "" || strings.ContainsAny(c.Model, " /?&") {
+	if c.Provider != ProviderGemini && c.Provider != ProviderQwen {
+		return fmt.Errorf("不支持的实时语音服务商：%s", c.Provider)
+	}
+	if strings.TrimSpace(c.Model) == "" || strings.ContainsAny(c.Model, " ?&") {
 		return errors.New("请填写正确的实时语音模型名称")
 	}
-	if !strings.Contains(c.Model, "omni") || !strings.Contains(c.Model, "realtime") {
-		return fmt.Errorf("%s 不是实时对话模型。请选择 Omni Realtime 系列，例如 %s", c.Model, DefaultModel)
+	if c.Provider == ProviderQwen {
+		if !strings.Contains(c.Model, "omni") || !strings.Contains(c.Model, "realtime") {
+			return fmt.Errorf("%s 不是实时对话模型。请选择 Omni Realtime 系列，例如 %s", c.Model, DefaultQwenModel)
+		}
 	}
 	if c.URL != "" {
 		if strings.Contains(c.URL, "{") {
@@ -221,8 +262,22 @@ func (c Config) Validate() error {
 // RingDelay is how long a call rings before the assistant answers.
 func (c Config) RingDelay() time.Duration { return time.Duration(c.RingDelaySec) * time.Second }
 
-// Endpoint returns the realtime WebSocket URL including the model.
+// Endpoint returns the realtime WebSocket URL including the model when needed.
 func (c Config) Endpoint(llm classify.Config) (string, error) {
+	if c.Provider == ProviderGemini {
+		raw := strings.TrimSpace(c.URL)
+		if raw == "" {
+			return DefaultGeminiEndpoint, nil
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", err
+		}
+		if u.Path == "" || u.Path == "/" {
+			u.Path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+		}
+		return u.String(), nil
+	}
 	raw := c.URL
 	if raw == "" {
 		base, err := url.Parse(llm.BaseURL)

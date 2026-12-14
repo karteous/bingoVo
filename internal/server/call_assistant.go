@@ -149,6 +149,10 @@ func bailianHost(host string) bool {
 	return strings.HasSuffix(host, ".aliyuncs.com") || strings.HasSuffix(host, ".alibabacloud.com")
 }
 
+func googleHost(host string) bool {
+	return host == "generativelanguage.googleapis.com" || strings.HasSuffix(host, ".googleapis.com")
+}
+
 func (s *Server) withAssistantKey(ctx context.Context, req assistantRequest) (assistant.Config, error) {
 	cfg := req.Config
 	cfg.Normalize()
@@ -179,7 +183,7 @@ func (s *Server) withAssistantKey(ctx context.Context, req assistantRequest) (as
 	derived := cfg
 	derived.URL = ""
 	from, _ := derived.Endpoint(llm)
-	if host != urlHostOf(was) && host != urlHostOf(from) && !bailianHost(host) {
+	if host != urlHostOf(was) && host != urlHostOf(from) && !bailianHost(host) && !googleHost(host) {
 		return cfg, errRetypeClassifierKey
 	}
 	return cfg, nil
@@ -188,6 +192,7 @@ func (s *Server) withAssistantKey(ctx context.Context, req assistantRequest) (as
 func (s *Server) assistantSettingsPayload(ctx context.Context, cfg assistant.Config) map[string]any {
 	out := map[string]any{
 		"enabled":          cfg.Enabled,
+		"provider":         cfg.Provider,
 		"ring_delay_sec":   cfg.RingDelaySec,
 		"greeting":         cfg.Greeting,
 		"instructions":     cfg.Instructions,
@@ -237,7 +242,11 @@ func (s *Server) assistantSettingsPayload(ctx context.Context, cfg assistant.Con
 	} else {
 		out["endpoint"] = ep
 		if cfg.Key(llm) == "" {
-			out["problem"] = "还没有 API Key：在这里填写，或在“智能分类”里配置"
+			if cfg.Provider == assistant.ProviderGemini {
+				out["problem"] = "还没有 Gemini API Key：请在这里填写独立 API Key"
+			} else {
+				out["problem"] = "还没有 API Key：在这里填写，或在“智能分类”里配置"
+			}
 		}
 	}
 	return out

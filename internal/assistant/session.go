@@ -194,7 +194,7 @@ func sessionUpdate(cfg Config, prompt string, f audioFormat) map[string]any {
 }
 
 type session struct {
-	c       *conn
+	c       realtimeTransport
 	events  <-chan serverEvent
 	readErr <-chan error
 	format  audioFormat
@@ -203,13 +203,29 @@ type session struct {
 }
 
 func open(ctx context.Context, cfg Config, endpoint, apiKey string) (*session, error) {
+	cfg.Normalize()
+	prompt := instructions(cfg)
+	if cfg.Provider == ProviderGemini {
+		g, err := dialGemini(ctx, endpoint, apiKey)
+		if err != nil {
+			return nil, err
+		}
+		life, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		events, readErr := g.events(life)
+		ss := &session{c: g, events: events, readErr: readErr, prompt: prompt, cancel: cancel}
+		if ss.format, err = configureGemini(ctx, g, events, cfg, ss.prompt); err != nil {
+			ss.close()
+			return nil, err
+		}
+		return ss, nil
+	}
 	c, err := dial(ctx, endpoint, apiKey)
 	if err != nil {
 		return nil, err
 	}
 	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	events, readErr := c.events(life)
-	ss := &session{c: c, events: events, readErr: readErr, prompt: instructions(cfg), cancel: cancel}
+	ss := &session{c: c, events: events, readErr: readErr, prompt: prompt, cancel: cancel}
 	if ss.format, err = configure(ctx, c, events, cfg, ss.prompt); err != nil {
 		ss.close()
 		return nil, err
@@ -239,13 +255,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 	usage.Format = format.String()
 	down := newDecimator(format.out)
 	fast := newStretcher(cfg.SpeechRate)
-	if err := c.send(ctx, map[string]any{"type": "conversation.item.create", "item": map[string]any{
-		"type": "message", "role": "user",
-		"content": []any{map[string]any{"type": "input_text", "text": connectedCue}},
-	}}); err != nil {
-		return usage, err
-	}
-	if err := c.send(ctx, map[string]any{"type": "response.create"}); err != nil {
+	if err := c.sendStartGreeting(ctx, connectedCue); err != nil {
 		return usage, err
 	}
 	line.SetPhase(PhaseTalking)
@@ -277,7 +287,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				if n++; n%sendEvery != 0 {
 					continue
 				}
-				err := c.send(ctx, map[string]any{"type": "input_audio_buffer.append", "audio": base64.StdEncoding.EncodeToString(batch)})
+				err := c.sendAudio(ctx, batch)
 				batch = batch[:0]
 				if err != nil {
 					sendErr <- err
@@ -306,9 +316,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 			return
 		}
 		wrapped = true
-		_ = c.send(ctx, map[string]any{"type": "session.update", "session": map[string]any{
-			"instructions": prompt + "\n" + why + "请在下一句话里客气地告诉对方你会转告" + cfg.owner() + "，然后道别并调用 end_call。",
-		}})
+		_ = c.sendWrapUp(ctx, prompt, why, cfg.owner())
 	}
 	muted := false
 	var firstAudio time.Time
@@ -365,7 +373,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 			if !heardAt.IsZero() && now.Sub(heardAt) > replyWait && !responding && !ending {
 				heardAt = time.Time{}
 				usage.Nudged++
-				_ = c.send(ctx, map[string]any{"type": "response.create"})
+				_ = c.nudgeResponse(ctx)
 			}
 			if gap := now.Sub(time.Unix(0, lastFrame.Load())); gap > audioGap != audioLost {
 				audioLost = !audioLost
@@ -428,7 +436,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				if responding && !ending {
 					usage.Interrupted++
 					muted = true
-					_ = c.send(ctx, map[string]any{"type": "response.cancel"})
+					_ = c.cancelResponse(ctx)
 				}
 			case "input_audio_buffer.speech_stopped":
 				lastActivity = time.Now()
@@ -474,9 +482,10 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				if e.Name == "end_call" {
 					ending = true
 					line.SetPhase(PhaseEnding)
-					_ = c.send(ctx, map[string]any{"type": "conversation.item.create", "item": map[string]any{
-						"type": "function_call_output", "call_id": e.CallID, "output": "好的，电话将在你说完后挂断。",
-					}})
+					_ = c.sendToolResult(ctx, e.CallID, e.Name, "好的，电话将在你说完后挂断。")
+					if !responding && hangAt.IsZero() {
+						hangAt = time.Now().Add(800 * time.Millisecond)
+					}
 				}
 			case "response.done":
 				responding = false

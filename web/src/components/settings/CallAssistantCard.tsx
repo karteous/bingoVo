@@ -19,7 +19,13 @@ import { message } from "../ui/message";
 import { CardDecor, CardIcon, CardTitle } from "./Cards";
 import { NotificationDeviceScope, PasswordInput } from "./controls";
 
-const MODELS = [
+const GEMINI_MODELS = [
+  { id: "gemini-4-live", name: "Gemini 4 Live（推荐，实时原生语音）" },
+  { id: "gemini-2.5-flash-native-audio-preview-09-2025", name: "Gemini 2.5 Flash Native Audio" },
+  { id: "gemini-2.0-flash-live-001", name: "Gemini 2.0 Flash Live" },
+];
+
+const QWEN_MODELS = [
   { id: "qwen3.8-omni-flash-realtime", name: "Qwen3.8 Omni Flash（推荐，支持语义断句）" },
   { id: "qwen3.5-omni-plus-realtime", name: "Qwen3.5 Omni Plus（效果更好）" },
   { id: "qwen3.5-omni-flash-realtime", name: "Qwen3.5 Omni Flash（低延迟）" },
@@ -27,6 +33,17 @@ const MODELS = [
 ];
 
 type Voice = { id: string; name: string };
+
+const VOICES_GEMINI: Voice[] = [
+  { id: "Kore", name: "Kore（自然女声，默认）" },
+  { id: "Aoede", name: "Aoede（柔和女声）" },
+  { id: "Leda", name: "Leda（清亮女声）" },
+  { id: "Zephyr", name: "Zephyr（轻快女声）" },
+  { id: "Puck", name: "Puck（自然男声）" },
+  { id: "Charon", name: "Charon（沉稳男声）" },
+  { id: "Fenrir", name: "Fenrir（浑厚男声）" },
+  { id: "Orus", name: "Orus（稳重男声）" },
+];
 
 const VOICES_38: Voice[] = [
   { id: "Tina", name: "甜甜 Tina（温暖女声）" },
@@ -53,7 +70,12 @@ const VOICES_30: Voice[] = [
   { id: "Ryan", name: "Ryan（男声）" },
 ];
 
-function voicesFor(model: string): Voice[] {
+function modelsFor(provider: "gemini" | "qwen") {
+  return provider === "qwen" ? QWEN_MODELS : GEMINI_MODELS;
+}
+
+function voicesFor(provider: "gemini" | "qwen", model: string): Voice[] {
+  if (provider === "gemini") return VOICES_GEMINI;
   if (model.startsWith("qwen3-omni")) return VOICES_30;
   if (model.startsWith("qwen3.5")) return VOICES_35;
   return VOICES_38;
@@ -84,6 +106,7 @@ export function CallAssistantCard({
   const [apiKey, setApiKey] = useState<string | null>(null);
   const [endpointMode, setEndpointMode] = useState<EndpointMode>("auto");
   const [workspace, setWorkspace] = useState("");
+  const [customModel, setCustomModel] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -91,12 +114,15 @@ export function CallAssistantCard({
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const applyData = useCallback((d: CallAssistantSettings) => {
-    setData(d);
-    setForm(d);
-    setEndpointMode(detectEndpointMode(d.url));
-    setWorkspace(d.url.match(REGION_URL)?.[1] ?? d.workspaceId ?? "");
+    const provider = d.provider === "qwen" ? "qwen" : "gemini";
+    const normalized = { ...d, provider } as CallAssistantSettings;
+    setData(normalized);
+    setForm(normalized);
+    setEndpointMode(detectEndpointMode(normalized.url));
+    setWorkspace(normalized.url.match(REGION_URL)?.[1] ?? normalized.workspaceId ?? "");
+    setCustomModel(!modelsFor(provider).some((m) => m.id === normalized.model));
     setApiKey(null);
-    if (d.problem) setModelOpen(true);
+    if (normalized.problem) setModelOpen(true);
   }, []);
 
   useEffect(() => {
@@ -115,6 +141,7 @@ export function CallAssistantCard({
     if (!form) return {};
     return {
       enabled: form.enabled,
+      provider: form.provider,
       ringDelaySec: form.ringDelaySec,
       greeting: form.greeting,
       instructions: form.instructions,
@@ -172,7 +199,9 @@ export function CallAssistantCard({
     }
   };
 
-  const voices = form ? voicesFor(form.model) : VOICES_38;
+  const provider = form?.provider === "qwen" ? "qwen" : "gemini";
+  const models = modelsFor(provider);
+  const voices = form ? voicesFor(provider, form.model) : VOICES_GEMINI;
 
   return (
     <div className="ui-card group relative overflow-hidden p-8 lg:col-span-2">
@@ -310,21 +339,50 @@ export function CallAssistantCard({
             </button>
             {modelOpen ? (
               <div className="space-y-4 border-t border-gray-200/80 p-4 dark:border-white/10">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-gray-600 dark:text-gray-300">{t("实时语音服务商")}</label>
+                  <Select
+                    value={provider}
+                    onChange={(val) => {
+                      const nextProvider = val === "qwen" ? "qwen" : "gemini";
+                      const nextModels = modelsFor(nextProvider);
+                      const nextModel = nextModels[0].id;
+                      const nextVoice = voicesFor(nextProvider, nextModel)[0].id;
+                      setCustomModel(false);
+                      setEndpointMode("auto");
+                      set({
+                        provider: nextProvider,
+                        model: nextModel,
+                        voice: nextVoice,
+                        url: "",
+                      });
+                    }}
+                    options={[
+                      { value: "gemini", label: "Google Gemini Live（推荐，支持 gemini-4-live）" },
+                      { value: "qwen", label: "阿里云百炼 Qwen Omni Realtime" },
+                    ]}
+                  />
+                </div>
+
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-gray-600 dark:text-gray-300">{t("实时语音模型")}</label>
                     <Select
-                      value={MODELS.some((m) => m.id === form.model) ? form.model : "_custom"}
+                      value={!customModel && models.some((m) => m.id === form.model) ? form.model : "_custom"}
                       onChange={(val) => {
-                        if (val === "_custom") return;
-                        const list = voicesFor(val);
+                        if (val === "_custom") {
+                          setCustomModel(true);
+                          return;
+                        }
+                        setCustomModel(false);
+                        const list = voicesFor(provider, val);
                         set({
                           model: val,
                           voice: list.some((v) => v.id === form.voice) ? form.voice : list[0].id,
                         });
                       }}
                       options={[
-                        ...MODELS.map((m) => ({ value: m.id, label: m.name })),
+                        ...models.map((m) => ({ value: m.id, label: m.name })),
                         { value: "_custom", label: "自定义模型名" },
                       ]}
                     />
@@ -332,25 +390,50 @@ export function CallAssistantCard({
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-gray-600 dark:text-gray-300">{t("接口地域 / 模式")}</label>
                     <Select
-                      value={endpointMode}
+                      value={provider === "gemini" && endpointMode !== "custom" ? "auto" : endpointMode}
                       onChange={(val) => {
                         const mode = val as EndpointMode;
                         setEndpointMode(mode);
                         if (mode === "auto") set({ url: "" });
-                        else if (mode === "custom") set({ url: form.url || data.derivedEndpoint.split("?")[0] });
-                        else set({ url: buildRegionURL(workspace, mode) });
+                        else if (mode === "custom") {
+                          set({
+                            url:
+                              form.url ||
+                              (provider === "gemini"
+                                ? "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+                                : data.derivedEndpoint.split("?")[0]),
+                          });
+                        } else set({ url: buildRegionURL(workspace, mode) });
                       }}
-                      options={[
-                        { value: "auto", label: "跟随短信分类（从百炼 Base URL 推导）" },
-                        { value: "cn-beijing", label: "阿里云百炼 · 北京" },
-                        { value: "ap-southeast-1", label: "阿里云百炼 · 新加坡" },
-                        { value: "custom", label: "自定义 WebSocket 地址" },
-                      ]}
+                      options={
+                        provider === "gemini"
+                          ? [
+                              { value: "auto", label: "Google 官方默认（generativelanguage.googleapis.com）" },
+                              { value: "custom", label: "自定义 WebSocket / 反代地址" },
+                            ]
+                          : [
+                              { value: "auto", label: "跟随短信分类（从百炼 Base URL 推导）" },
+                              { value: "cn-beijing", label: "阿里云百炼 · 北京" },
+                              { value: "ap-southeast-1", label: "阿里云百炼 · 新加坡" },
+                              { value: "custom", label: "自定义 WebSocket 地址" },
+                            ]
+                      }
                     />
                   </div>
                 </div>
 
-                {endpointMode === "cn-beijing" || endpointMode === "ap-southeast-1" ? (
+                {customModel ? (
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-gray-600 dark:text-gray-300">自定义模型名称</label>
+                    <Input
+                      value={form.model}
+                      onChange={(e) => set({ model: e.target.value.trim() })}
+                      placeholder={provider === "gemini" ? "gemini-4-live" : "qwen3.8-omni-flash-realtime"}
+                    />
+                  </div>
+                ) : null}
+
+                {provider === "qwen" && (endpointMode === "cn-beijing" || endpointMode === "ap-southeast-1") ? (
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-gray-600 dark:text-gray-300">业务空间 ID (Workspace ID)</label>
                     <Input
@@ -371,7 +454,11 @@ export function CallAssistantCard({
                     <Input
                       value={form.url}
                       onChange={(e) => set({ url: e.target.value })}
-                      placeholder="wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+                      placeholder={
+                        provider === "gemini"
+                          ? "wss://your-proxy.example.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+                          : "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+                      }
                     />
                   </div>
                 ) : null}
@@ -379,7 +466,9 @@ export function CallAssistantCard({
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <label className="text-xs font-semibold text-gray-600 dark:text-gray-300">
-                      独立 API Key（留空则共用“短信分类”的密钥）
+                      {provider === "gemini"
+                        ? "Gemini API Key（也可与“短信分类”共用）"
+                        : "独立 API Key（留空则共用“短信分类”的密钥）"}
                     </label>
                     {data.hasOwnKey && apiKey === null ? (
                       <button type="button" onClick={() => setApiKey("")} className="text-xs text-rose-500 hover:underline">
@@ -395,7 +484,9 @@ export function CallAssistantCard({
                         ? `已保存 (${data.ownKeyHint})，留空保持不变`
                         : data.hasSharedKey
                           ? "已共用短信分类的 API Key（也可单独填写）"
-                          : "sk-..."
+                          : provider === "gemini"
+                            ? "AIza..."
+                            : "sk-..."
                     }
                   />
                 </div>

@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,17 @@ import (
 
 	"github.com/coder/websocket"
 )
+
+type realtimeTransport interface {
+	events(ctx context.Context) (<-chan serverEvent, <-chan error)
+	sendStartGreeting(ctx context.Context, cue string) error
+	sendAudio(ctx context.Context, pcm []byte) error
+	sendWrapUp(ctx context.Context, prompt, why, owner string) error
+	sendToolResult(ctx context.Context, callID, name, output string) error
+	cancelResponse(ctx context.Context) error
+	nudgeResponse(ctx context.Context) error
+	close()
+}
 
 // conn is a Qwen-Omni-Realtime WebSocket session.
 type conn struct {
@@ -53,6 +65,43 @@ func (c *conn) send(ctx context.Context, event map[string]any) error {
 }
 
 func (c *conn) close() { _ = c.ws.Close(websocket.StatusNormalClosure, "") }
+
+func (c *conn) sendStartGreeting(ctx context.Context, cue string) error {
+	if err := c.send(ctx, map[string]any{"type": "conversation.item.create", "item": map[string]any{
+		"type": "message", "role": "user",
+		"content": []any{map[string]any{"type": "input_text", "text": cue}},
+	}}); err != nil {
+		return err
+	}
+	return c.send(ctx, map[string]any{"type": "response.create"})
+}
+
+func (c *conn) sendAudio(ctx context.Context, pcm []byte) error {
+	return c.send(ctx, map[string]any{
+		"type":  "input_audio_buffer.append",
+		"audio": base64.StdEncoding.EncodeToString(pcm),
+	})
+}
+
+func (c *conn) sendWrapUp(ctx context.Context, prompt, why, owner string) error {
+	return c.send(ctx, map[string]any{"type": "session.update", "session": map[string]any{
+		"instructions": prompt + "\n" + why + "请在下一句话里客气地告诉对方你会转告" + owner + "，然后道别并调用 end_call。",
+	}})
+}
+
+func (c *conn) sendToolResult(ctx context.Context, callID, _, output string) error {
+	return c.send(ctx, map[string]any{"type": "conversation.item.create", "item": map[string]any{
+		"type": "function_call_output", "call_id": callID, "output": output,
+	}})
+}
+
+func (c *conn) cancelResponse(ctx context.Context) error {
+	return c.send(ctx, map[string]any{"type": "response.cancel"})
+}
+
+func (c *conn) nudgeResponse(ctx context.Context) error {
+	return c.send(ctx, map[string]any{"type": "response.create"})
+}
 
 // serverEvent holds the fields used from every server event type.
 type serverEvent struct {

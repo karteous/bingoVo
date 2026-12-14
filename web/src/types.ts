@@ -443,6 +443,7 @@ export interface ClassifyLogItem {
 
 export interface CallAssistantSettings {
   enabled: boolean;
+  provider: "gemini" | "qwen";
   ringDelaySec: number;
   greeting: string;
   instructions: string;

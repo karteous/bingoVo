@@ -127,8 +127,9 @@ func TestClassifierAndAssistantAPI(t *testing.T) {
 		t.Fatalf("reclassify affected manual message: %v", affected)
 	}
 
-	// 5. GET & PUT /api/settings/assistant & GET /api/assistant/status
+	// 5. GET & PUT /api/settings/assistant (Qwen backward compat + Gemini Live default)
 	code, parsed, raw = do(http.MethodPut, "/api/settings/assistant", map[string]any{
+		"provider":         "qwen",
 		"enabled":          true,
 		"ring_delay_sec":   10,
 		"greeting":         "喂您好",
@@ -149,7 +150,7 @@ func TestClassifierAndAssistantAPI(t *testing.T) {
 		"device_ids":       []string{"dev1"},
 	})
 	if code != http.StatusOK {
-		t.Fatalf("PUT /api/settings/assistant = %d (%s)", code, raw)
+		t.Fatalf("PUT /api/settings/assistant (qwen) = %d (%s)", code, raw)
 	}
 	adata := parsed["data"].(map[string]any)
 	if adata["has_shared_key"] != true || adata["problem"] != "" {
@@ -157,6 +158,39 @@ func TestClassifierAndAssistantAPI(t *testing.T) {
 	}
 	if !strings.HasPrefix(adata["endpoint"].(string), "wss://dashscope.aliyuncs.com/api-ws/v1/realtime") {
 		t.Fatalf("unexpected derived endpoint: %v", adata["endpoint"])
+	}
+
+	code, parsed, raw = do(http.MethodPut, "/api/settings/assistant", map[string]any{
+		"provider":         "gemini",
+		"enabled":          true,
+		"ring_delay_sec":   10,
+		"greeting":         "喂您好",
+		"instructions":     "快递放门口",
+		"model":            "gemini-4-live",
+		"voice":            "Kore",
+		"max_duration_sec": 180,
+		"url":              "",
+		"owner_name":       "张先生",
+		"style":            "warm",
+		"disclose_ai":      false,
+		"speech_rate":      1.1,
+		"daily_limit":      20,
+		"per_caller_max":   3,
+		"max_turns":        12,
+		"record":           "assistant",
+		"keep_days":        90,
+		"device_ids":       []string{"dev1"},
+		"api_key":          "AIza-test-gemini-key",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT /api/settings/assistant (gemini) = %d (%s)", code, raw)
+	}
+	gdata := parsed["data"].(map[string]any)
+	if gdata["provider"] != "gemini" || gdata["model"] != "gemini-4-live" || gdata["problem"] != "" {
+		t.Fatalf("unexpected gemini assistant settings: %#v", gdata)
+	}
+	if !strings.Contains(gdata["endpoint"].(string), "BidiGenerateContent") {
+		t.Fatalf("unexpected gemini endpoint: %v", gdata["endpoint"])
 	}
 
 	code, parsed, raw = do(http.MethodGet, "/api/assistant/status", nil)

@@ -19,9 +19,21 @@ import (
 )
 
 func TestEndpoint(t *testing.T) {
-	cfg := DefaultConfig()
+	// DefaultConfig now defaults to Gemini Live.
+	gcfg := DefaultConfig()
+	got, err := gcfg.Endpoint(classify.Config{})
+	if err != nil || got != DefaultGeminiEndpoint {
+		t.Fatalf("Gemini default Endpoint = %q, %v; want %q", got, err, DefaultGeminiEndpoint)
+	}
+	gcfg.URL = "wss://proxy.example.com"
+	if got, err := gcfg.Endpoint(classify.Config{}); err != nil || !strings.HasPrefix(got, "wss://proxy.example.com/ws/") {
+		t.Fatalf("Gemini proxy Endpoint = %q, %v", got, err)
+	}
+
+	cfg := Config{Provider: ProviderQwen, Model: DefaultQwenModel, Voice: DefaultQwenVoice}
+	cfg.Normalize()
 	llm := classify.Config{Provider: classify.ProviderOpenAI, BaseURL: "https://ws-abc.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"}
-	got, err := cfg.Endpoint(llm)
+	got, err = cfg.Endpoint(llm)
 	want := "wss://ws-abc.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime"
 	if err != nil || got != want {
 		t.Fatalf("Endpoint = %q, %v; want %q", got, err, want)
@@ -30,7 +42,8 @@ func TestEndpoint(t *testing.T) {
 	if got, _ := cfg.Endpoint(llm); got != "wss://example.com/rt?model=x" {
 		t.Fatalf("explicit URL = %q", got)
 	}
-	if _, err := DefaultConfig().Endpoint(classify.Config{Provider: classify.ProviderAnthropic}); err == nil {
+	qwenOnly := Config{Provider: ProviderQwen, Model: DefaultQwenModel}
+	if _, err := qwenOnly.Endpoint(classify.Config{Provider: classify.ProviderAnthropic}); err == nil {
 		t.Fatal("no error without a Bailian base URL")
 	}
 }
@@ -210,6 +223,9 @@ func TestTalk(t *testing.T) {
 		}
 	}()
 	cfg := DefaultConfig()
+	cfg.Provider = ProviderQwen
+	cfg.Model = DefaultQwenModel
+	cfg.Voice = DefaultQwenVoice
 	cfg.Instructions = "快递放门口"
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -267,5 +283,146 @@ func TestSummarize(t *testing.T) {
 	})
 	if sum.Caller != "顺丰快递员" || sum.Category != "快递外卖" || sum.Urgency != "中" {
 		t.Fatalf("unexpected summary: %+v", sum)
+	}
+}
+
+func TestGeminiLiveSessionFlow(t *testing.T) {
+	var setup map[string]any
+	var audioBytes int
+	var toolAck bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("key") != "gemini-test-key" || r.Header.Get("x-goog-api-key") != "gemini-test-key" {
+			http.Error(w, "missing key", http.StatusUnauthorized)
+			return
+		}
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer ws.Close(websocket.StatusNormalClosure, "")
+		ctx := r.Context()
+
+		_, rawSetup, err := ws.Read(ctx)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = json.Unmarshal(rawSetup, &setup)
+		// Gemini Live 经常以 Binary 帧发送 UTF-8 JSON
+		_ = ws.Write(ctx, websocket.MessageBinary, []byte(`{"setupComplete":{}}`))
+
+		sendJSON := func(v any) {
+			b, _ := json.Marshal(v)
+			_ = ws.Write(ctx, websocket.MessageBinary, b)
+		}
+
+		for {
+			_, msg, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var in map[string]any
+			if json.Unmarshal(msg, &in) != nil {
+				continue
+			}
+			if _, ok := in["clientContent"]; ok {
+				pcm := base64.StdEncoding.EncodeToString(sine(24000, 500, 500*time.Millisecond, 5000))
+				sendJSON(map[string]any{
+					"serverContent": map[string]any{
+						"modelTurn": map[string]any{
+							"parts": []any{
+								map[string]any{"inlineData": map[string]any{"mimeType": "audio/pcm;rate=24000", "data": pcm}},
+							},
+						},
+						"outputTranscription": map[string]any{"text": "喂您好"},
+						"turnComplete":        true,
+					},
+					"usageMetadata": map[string]any{"promptTokenCount": 12, "responseTokenCount": 8},
+				})
+			}
+			if ri, ok := in["realtimeInput"].(map[string]any); ok {
+				if chunks, ok := ri["mediaChunks"].([]any); ok && len(chunks) > 0 {
+					c0 := chunks[0].(map[string]any)
+					b, _ := base64.StdEncoding.DecodeString(c0["data"].(string))
+					audioBytes += len(b)
+					if audioBytes >= 32000 {
+						sendJSON(map[string]any{
+							"serverContent": map[string]any{
+								"inputTranscription": map[string]any{"text": "快递到了"},
+								"interrupted":        true,
+							},
+						})
+						sendJSON(map[string]any{
+							"toolCall": map[string]any{
+								"functionCalls": []any{
+									map[string]any{"id": "call_g1", "name": "end_call"},
+								},
+							},
+						})
+					}
+				}
+			}
+			if tr, ok := in["toolResponse"].(map[string]any); ok {
+				if list, ok := tr["functionResponses"].([]any); ok && len(list) == 1 {
+					toolAck = true
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cfg := DefaultConfig()
+	cfg.SpeechRate = 1
+	cfg.URL = "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+	ss, err := open(context.Background(), cfg, cfg.URL, "gemini-test-key")
+	if err != nil {
+		t.Fatalf("open gemini: %v", err)
+	}
+
+	line := newFakeLine()
+	done := make(chan struct{})
+	var usage Usage
+	var talkErr error
+	go func() {
+		usage, talkErr = talk(context.Background(), cfg, ss, line)
+		close(done)
+	}()
+
+	for range 50 {
+		line.in <- make([]byte, 320)
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("gemini talk did not finish")
+	}
+	if talkErr != nil {
+		t.Fatalf("talk err = %v", talkErr)
+	}
+
+	sNode, _ := setup["setup"].(map[string]any)
+	if sNode["model"] != "models/gemini-4-live" {
+		t.Fatalf("setup model = %v, want models/gemini-4-live", sNode["model"])
+	}
+	if !toolAck {
+		t.Fatal("expected toolResponse for end_call")
+	}
+	line.mu.Lock()
+	defer line.mu.Unlock()
+	if !line.hungUp {
+		t.Fatal("did not hang up after gemini end_call")
+	}
+	if line.flushes != 1 {
+		t.Fatalf("flushes = %d, want 1", line.flushes)
+	}
+	if len(line.played) < 7000 {
+		t.Fatalf("played %d bytes, expected >= 7000", len(line.played))
+	}
+	if usage.InputTokens != 12 || usage.OutputTokens != 8 {
+		t.Fatalf("usage = %+v", usage)
 	}
 }
