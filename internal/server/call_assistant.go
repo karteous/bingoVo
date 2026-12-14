@@ -1098,8 +1098,13 @@ func (c *assistantCallSession) broadcastListen(aiSamples, callerSamples []int16)
 		c.mu.Unlock()
 		return
 	}
-	buf := make([]byte, assistantFrameBytes)
-	for i := range assistantFrameSamples {
+	n := max(len(aiSamples), len(callerSamples))
+	if n == 0 {
+		c.mu.Unlock()
+		return
+	}
+	buf := make([]byte, n*2)
+	for i := range n {
 		var s int32
 		if i < len(aiSamples) {
 			s += int32(aiSamples[i])
@@ -1123,7 +1128,10 @@ func (c *assistantCallSession) broadcastListen(aiSamples, callerSamples []int16)
 	c.mu.Unlock()
 }
 
-func (c *assistantCallSession) nextUplinkFrame() []byte {
+func (c *assistantCallSession) nextUplinkFrameN(count int) []byte {
+	if count <= 0 {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.prebuffer == 0 {
@@ -1143,13 +1151,91 @@ func (c *assistantCallSession) nextUplinkFrame() []byte {
 		}
 		return nil
 	}
-	frame := make([]byte, assistantFrameBytes)
+	frame := make([]byte, count*2)
 	n := copy(frame, c.out)
 	c.out = c.out[n:]
 	if len(c.out) == 0 {
 		c.out = nil
 	}
 	return frame
+}
+
+type uplinkShaper struct {
+	session    *assistantCallSession
+	gain       float64
+	wasSpeech  bool
+	lastSample int16
+	samples    []int16
+	fadeBuf    []int16
+	silence    []int16
+}
+
+func newUplinkShaper(session *assistantCallSession, gain float64) *uplinkShaper {
+	return &uplinkShaper{
+		session: session,
+		gain:    gain,
+	}
+}
+
+func (u *uplinkShaper) next(count int) []int16 {
+	if count <= 0 {
+		return nil
+	}
+	const fadeSamples = 32 // 4 ms @ 8 kHz
+	if cap(u.samples) < count {
+		u.samples = make([]int16, count)
+	} else {
+		u.samples = u.samples[:count]
+	}
+	if cap(u.fadeBuf) < count {
+		u.fadeBuf = make([]int16, count)
+	} else {
+		u.fadeBuf = u.fadeBuf[:count]
+	}
+	if cap(u.silence) < count {
+		u.silence = make([]int16, count)
+	} else {
+		u.silence = u.silence[:count]
+	}
+
+	frame := u.session.nextUplinkFrameN(count)
+	if frame != nil {
+		for i := range count {
+			v := int32(int16(binary.LittleEndian.Uint16(frame[i*2:])))
+			if u.gain != 1.0 {
+				v = int32(float64(v) * u.gain)
+			}
+			if v > 32767 {
+				v = 32767
+			} else if v < -32768 {
+				v = -32768
+			}
+			u.samples[i] = int16(v)
+		}
+		if !u.wasSpeech {
+			for i := 0; i < fadeSamples && i < count; i++ {
+				u.samples[i] = int16(int32(u.samples[i]) * int32(i+1) / fadeSamples)
+			}
+		}
+		u.wasSpeech = true
+		u.lastSample = u.samples[count-1]
+		return u.samples
+	}
+	if u.wasSpeech && u.lastSample != 0 {
+		for i := range count {
+			if i < fadeSamples {
+				u.fadeBuf[i] = int16(int32(u.lastSample) * int32(fadeSamples-1-i) / fadeSamples)
+			} else {
+				u.fadeBuf[i] = 0
+			}
+		}
+		u.wasSpeech = false
+		u.lastSample = 0
+		return u.fadeBuf
+	}
+	u.wasSpeech = false
+	u.lastSample = 0
+	return u.silence
 }
 
 func (c *assistantCallSession) takeCallerMixSamples() []int16 {
@@ -1165,115 +1251,133 @@ func (c *assistantCallSession) takeCallerMixSamples() []int16 {
 	return out
 }
 
+func (c *assistantCallSession) pushCallerFrames(samples []int16) {
+	// Slice into 20 ms (320 byte) frames expected by assistant.talk.
+	for offset := 0; offset < len(samples); offset += assistantFrameSamples {
+		end := min(offset+assistantFrameSamples, len(samples))
+		chunk := make([]byte, (end-offset)*2)
+		for i, s := range samples[offset:end] {
+			binary.LittleEndian.PutUint16(chunk[i*2:], uint16(s))
+		}
+		select {
+		case c.in <- chunk:
+		case <-c.done:
+			return
+		default:
+		}
+	}
+}
+
 func (c *assistantCallSession) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// 1. ReadPCM goroutine: modem/VoWiFi -> AI model + recorder.
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		defer cancel()
-		for {
-			select {
-			case <-c.done:
-				return
-			default:
-			}
-			samples, err := c.media.ReadPCM(ctx)
-			if err != nil {
-				c.stopOnly()
-				return
-			}
-			if c.recorder != nil {
-				c.recorder.AddDownlink(samples)
-			}
-			c.mu.Lock()
-			if len(c.callerMix) < assistantSampleRate {
-				c.callerMix = append(c.callerMix, samples...)
-			}
-			c.mu.Unlock()
-
-			// Slice into 20 ms (320 byte) frames expected by assistant.talk.
-			for offset := 0; offset < len(samples); offset += assistantFrameSamples {
-				end := min(offset+assistantFrameSamples, len(samples))
-				chunk := make([]byte, (end-offset)*2)
-				for i, s := range samples[offset:end] {
-					binary.LittleEndian.PutUint16(chunk[i*2:], uint16(s))
-				}
+	if c.transport == "vowifi" {
+		// 1. ReadPCM goroutine: VoWiFi -> AI model + recorder.
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			defer cancel()
+			for {
 				select {
-				case c.in <- chunk:
 				case <-c.done:
 					return
 				default:
 				}
-			}
-		}
-	}()
-
-	// 2. 20 ms uplink pacer: AI speech (or silence) -> modem/VoWiFi + recorder + listeners.
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		ticker := time.NewTicker(assistantFrameDuration)
-		defer ticker.Stop()
-		silence := make([]int16, assistantFrameSamples)
-		samples := make([]int16, assistantFrameSamples)
-		fadeBuf := make([]int16, assistantFrameSamples)
-		const fadeSamples = 32 // 4 ms @ 8 kHz
-		wasSpeech := false
-		var lastSample int16
-		loggedWriteErr := false
-		for {
-			select {
-			case <-c.done:
-				return
-			case <-ticker.C:
-				frame := c.nextUplinkFrame()
-				var toWrite []int16
-				if frame != nil {
-					for i := range samples {
-						samples[i] = int16(binary.LittleEndian.Uint16(frame[i*2:]))
-					}
-					if !wasSpeech {
-						for i := 0; i < fadeSamples && i < len(samples); i++ {
-							samples[i] = int16(int32(samples[i]) * int32(i+1) / fadeSamples)
-						}
-					}
-					wasSpeech = true
-					lastSample = samples[len(samples)-1]
-					toWrite = samples
-				} else if wasSpeech && lastSample != 0 {
-					for i := range fadeBuf {
-						if i < fadeSamples {
-							fadeBuf[i] = int16(int32(lastSample) * int32(fadeSamples-1-i) / fadeSamples)
-						} else {
-							fadeBuf[i] = 0
-						}
-					}
-					wasSpeech = false
-					lastSample = 0
-					toWrite = fadeBuf
-				} else {
-					wasSpeech = false
-					lastSample = 0
-					toWrite = silence
+				samples, err := c.media.ReadPCM(ctx)
+				if err != nil {
+					c.stopOnly()
+					return
 				}
+				if c.recorder != nil {
+					c.recorder.AddDownlink(samples)
+				}
+				c.mu.Lock()
+				if len(c.callerMix) < assistantSampleRate {
+					c.callerMix = append(c.callerMix, samples...)
+				}
+				c.mu.Unlock()
+				c.pushCallerFrames(samples)
+			}
+		}()
+
+		// 2. 20 ms uplink pacer: AI speech (or silence) -> VoWiFi + recorder + listeners.
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			ticker := time.NewTicker(assistantFrameDuration)
+			defer ticker.Stop()
+			shaper := newUplinkShaper(c, 1.0)
+			loggedWriteErr := false
+			for {
+				select {
+				case <-c.done:
+					return
+				case <-ticker.C:
+					toWrite := shaper.next(assistantFrameSamples)
+					if c.recorder != nil {
+						c.recorder.AddUplink(toWrite)
+					}
+					c.broadcastListen(toWrite, c.takeCallerMixSamples())
+					if err := c.media.WritePCM(toWrite); err != nil {
+						if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
+							return
+						}
+						if !loggedWriteErr && c.mgr != nil && c.mgr.s != nil && c.mgr.s.logger != nil {
+							loggedWriteErr = true
+							c.mgr.s.logger.Warn("assistant uplink WritePCM error", "device_id", c.deviceID, "error", err)
+						}
+					}
+				}
+			}
+		}()
+	} else {
+		// 基站直连（USB NMEA PCM）：由模组 ReadPCM 硬件时钟锁相驱动同步读写，
+		// 避免宿主机定时器与模组 8 kHz 晶振漂移引起周期性缓冲欠载/电流声。
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			defer cancel()
+			// 开局预写 2 帧 40ms 静音，激活模组双向 PCM 流并建立抗抖动水位。
+			primeSilence := make([]int16, 320)
+			for range 2 {
+				_ = c.media.WritePCM(primeSilence)
+			}
+			shaper := newUplinkShaper(c, 0.65)
+			loggedWriteErr := false
+			for {
+				select {
+				case <-c.done:
+					return
+				default:
+				}
+				samples, err := c.media.ReadPCM(ctx)
+				if err != nil {
+					c.stopOnly()
+					return
+				}
+				if c.recorder != nil {
+					c.recorder.AddDownlink(samples)
+				}
+				c.pushCallerFrames(samples)
+
+				toWrite := shaper.next(len(samples))
 				if c.recorder != nil {
 					c.recorder.AddUplink(toWrite)
 				}
-				c.broadcastListen(toWrite, c.takeCallerMixSamples())
+				c.broadcastListen(toWrite, samples)
 				if err := c.media.WritePCM(toWrite); err != nil {
 					if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
+						c.stopOnly()
 						return
 					}
-					if !loggedWriteErr && c.mgr.s.logger != nil {
+					if !loggedWriteErr && c.mgr != nil && c.mgr.s != nil && c.mgr.s.logger != nil {
 						loggedWriteErr = true
-						c.mgr.s.logger.Warn("assistant uplink WritePCM error", "device_id", c.deviceID, "error", err)
+						c.mgr.s.logger.Warn("assistant cellular uplink WritePCM error", "device_id", c.deviceID, "error", err)
 					}
 				}
 			}
-		}
-	}()
+		}()
+	}
 
 	// 3. Call liveness watcher: detect remote hangup even if ReadPCM blocks.
 	c.wg.Add(1)

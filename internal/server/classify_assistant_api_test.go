@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -208,6 +209,97 @@ func TestClassifierAndAssistantAPI(t *testing.T) {
 	pbData := parsed["data"].(map[string]any)
 	if pbData["matched"] != true {
 		t.Fatalf("expected matched=true for 95588, got %#v", pbData)
+	}
+}
+
+type fakeCellularMedia struct {
+	mu      sync.Mutex
+	reads   int
+	maxRead int
+	writes  [][]int16
+}
+
+func (f *fakeCellularMedia) ReadPCM(ctx context.Context) ([]int16, error) {
+	f.mu.Lock()
+	f.reads++
+	n := f.reads
+	f.mu.Unlock()
+	if n > f.maxRead {
+		return nil, io.EOF
+	}
+	frame := make([]int16, 320)
+	for i := range frame {
+		frame[i] = 100
+	}
+	return frame, nil
+}
+
+func (f *fakeCellularMedia) WritePCM(samples []int16) error {
+	f.mu.Lock()
+	cp := append([]int16(nil), samples...)
+	f.writes = append(f.writes, cp)
+	f.mu.Unlock()
+	return nil
+}
+
+func TestCellularClockLockedUplink(t *testing.T) {
+	media := &fakeCellularMedia{maxRead: 4}
+	sess := newAssistantCallSession(nil, "dev1", "dev1", 0, "10086", "cellular", media, nil, nil, nil)
+	if sess.status().Lines == nil {
+		t.Fatal("expected non-nil status().Lines")
+	}
+
+	// Queue 40 ms of AI speech (320 samples = 640 bytes @ 8kHz)
+	pcm := make([]byte, 640)
+	for i := range 320 {
+		pcm[i*2] = 0x10
+		pcm[i*2+1] = 0x27 // 10000
+	}
+	sess.Play(pcm)
+	sess.EndSpeech()
+
+	// Run only the cellular media loop (mirroring start() without dialing external LLM)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sess.wg.Add(1)
+	go func() {
+		defer sess.wg.Done()
+		primeSilence := make([]int16, 320)
+		for range 2 {
+			_ = sess.media.WritePCM(primeSilence)
+		}
+		shaper := newUplinkShaper(sess, 0.65)
+		for {
+			samples, err := sess.media.ReadPCM(ctx)
+			if err != nil {
+				sess.stopOnly()
+				return
+			}
+			sess.pushCallerFrames(samples)
+			toWrite := shaper.next(len(samples))
+			if err := sess.media.WritePCM(toWrite); err != nil {
+				return
+			}
+		}
+	}()
+
+	<-sess.done
+	sess.wg.Wait()
+
+	media.mu.Lock()
+	defer media.mu.Unlock()
+	// 2 prime writes + 4 clock-locked writes = 6 writes of 320 samples each
+	if len(media.writes) != 6 {
+		t.Fatalf("expected 6 writes (2 prime + 4 reads), got %d", len(media.writes))
+	}
+	for i, w := range media.writes {
+		if len(w) != 320 {
+			t.Fatalf("write[%d] len = %d, want 320", i, len(w))
+		}
+	}
+	// Check gain scaling (0.65 * 10000 = 6500) on non-faded tail sample of write[2]
+	if got := media.writes[2][319]; got != 6500 {
+		t.Fatalf("expected attenuated sample 6500, got %d", got)
 	}
 }
 
