@@ -507,6 +507,7 @@ func (s *sipServer) handleRegister(
 	s.gateway.sessionMu.Lock()
 	s.gateway.activeSession = sess
 	s.gateway.sessionMu.Unlock()
+	s.gateway.notifyClientRegistered(sess)
 
 	remoteDisplay := fmt.Sprintf("%s (%s)", sess.remoteAddrStr, strings.ToUpper(transport))
 	s.gateway.setStatus(func(st *Status) {

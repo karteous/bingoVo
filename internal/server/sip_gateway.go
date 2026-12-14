@@ -73,6 +73,11 @@ func (s *Server) handleSIPGatewaySettings(w http.ResponseWriter, r *http.Request
 			RTPPortMin         int      `json:"rtp_port_min"`
 			RTPPortMax         int      `json:"rtp_port_max"`
 			RegisterExpires    int      `json:"register_expires"`
+			YakPushToken       string   `json:"yak_push_token"`
+			YakPushSecret      *string  `json:"yak_push_secret"`
+			ClearYakPushSecret bool     `json:"clear_yak_push_secret"`
+			YakPushEnv         string   `json:"yak_push_env"`
+			YakPushEncrypt     *bool    `json:"yak_push_encrypt"`
 		}
 		if err := s.decodeJSON(w, r, &request); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -102,6 +107,25 @@ func (s *Server) handleSIPGatewaySettings(w http.ResponseWriter, r *http.Request
 			}
 		}
 
+		var newYakSecret *string
+		if request.YakPushSecret != nil {
+			sec := strings.TrimSpace(*request.YakPushSecret)
+			if sec == store.SecretMask {
+				sec = ""
+			}
+			if sec != "" {
+				if err := sipgateway.ValidateYakPushSecret(sec); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid_sip_gateway_config", err.Error())
+					return
+				}
+				newYakSecret = &sec
+			}
+		}
+		yakEncrypt := current.YakPushEncrypt
+		if request.YakPushEncrypt != nil {
+			yakEncrypt = *request.YakPushEncrypt
+		}
+
 		cfg := sipgateway.Config{
 			Enabled:            enabled,
 			Mode:               request.Mode,
@@ -122,6 +146,9 @@ func (s *Server) handleSIPGatewaySettings(w http.ResponseWriter, r *http.Request
 			RTPPortMin:         request.RTPPortMin,
 			RTPPortMax:         request.RTPPortMax,
 			RegisterExpires:    request.RegisterExpires,
+			YakPushToken:       request.YakPushToken,
+			YakPushEnv:         request.YakPushEnv,
+			YakPushEncrypt:     yakEncrypt,
 		}
 		if cfg.Enabled && newPassword == nil && (request.ClearPassword || !currentHasPassword(r.Context(), s.store)) {
 			writeError(w, http.StatusBadRequest, "invalid_sip_gateway_config", "SIP password is required when enabling the gateway")
@@ -132,6 +159,14 @@ func (s *Server) handleSIPGatewaySettings(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_sip_gateway_config", err.Error())
 			return
+		}
+		if err := sipgateway.SaveYakPushSecret(r.Context(), s.store, newYakSecret, request.ClearYakPushSecret); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_sip_gateway_config", err.Error())
+			return
+		}
+		if reloaded, reloadedHasPw, reloadErr := sipgateway.LoadConfig(r.Context(), s.store); reloadErr == nil {
+			saved = reloaded
+			hasPassword = reloadedHasPw
 		}
 		if s.sipGateway != nil {
 			s.sipGateway.ApplyConfig(saved)
@@ -178,6 +213,10 @@ func sipGatewaySettingsPayload(cfg sipgateway.Config, hasPassword bool, status s
 			"rtp_port_min":         cfg.RTPPortMin,
 			"rtp_port_max":         cfg.RTPPortMax,
 			"register_expires":     cfg.RegisterExpires,
+			"yak_push_token":       cfg.YakPushToken,
+			"yak_push_env":         cfg.YakPushEnv,
+			"yak_push_encrypt":     cfg.YakPushEncrypt,
+			"has_yak_push_secret":  cfg.YakPushSecret != "",
 		},
 		"status": status,
 	}

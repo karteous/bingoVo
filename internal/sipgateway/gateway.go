@@ -87,6 +87,10 @@ type Gateway struct {
 
 	reconfigCh  chan struct{}
 	reconnectCh chan struct{}
+
+	yakPusher  *yakAPNsPusher
+	regWaitMu  sync.Mutex
+	regWaiters map[chan *sipSession]struct{}
 }
 
 // New creates a new SIP Gateway instance.
@@ -101,6 +105,8 @@ func New(backend Backend, logger *slog.Logger) *Gateway {
 		status:      Status{State: "disabled"},
 		reconfigCh:  make(chan struct{}, 1),
 		reconnectCh: make(chan struct{}, 1),
+		yakPusher:   newYakAPNsPusher(),
+		regWaiters:  make(map[chan *sipSession]struct{}),
 	}
 }
 
@@ -186,6 +192,59 @@ func (g *Gateway) closeActiveSession() {
 	if sess != nil {
 		sess.Close()
 	}
+}
+
+func (g *Gateway) notifyClientRegistered(sess *sipSession) {
+	if sess == nil {
+		return
+	}
+	g.regWaitMu.Lock()
+	for ch := range g.regWaiters {
+		select {
+		case ch <- sess:
+		default:
+		}
+		delete(g.regWaiters, ch)
+	}
+	g.regWaitMu.Unlock()
+}
+
+func (g *Gateway) waitForClientRegister(ctx context.Context) *sipSession {
+	ch := make(chan *sipSession, 1)
+	g.regWaitMu.Lock()
+	g.regWaiters[ch] = struct{}{}
+	g.regWaitMu.Unlock()
+	defer func() {
+		g.regWaitMu.Lock()
+		delete(g.regWaiters, ch)
+		g.regWaitMu.Unlock()
+	}()
+
+	select {
+	case sess := <-ch:
+		return sess
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+func (g *Gateway) sendYakIncomingPush(ctx context.Context, cfg Config, callerNumber, callerName, callID string) error {
+	if g.yakPusher == nil || !cfg.HasYakPush() {
+		return errors.New("YakPhone push is not configured")
+	}
+	user := strings.TrimSpace(callerNumber)
+	if user == "" {
+		user = "unknown"
+	}
+	user = strings.NewReplacer("<", "", ">", "", " ", "", "\r", "", "\n", "").Replace(user)
+	callerURI := fmt.Sprintf("sip:%s@%s", user, formatURIHost(cfg.EffectiveDomain()))
+	apnsID, err := g.yakPusher.SendIncomingCall(ctx, cfg, callerURI, strings.TrimSpace(callerName), callID)
+	if err != nil {
+		g.logger.Warn("YakPhone APNs VoIP push failed", "caller", callerNumber, "apns_id", apnsID, "error", err)
+		return err
+	}
+	g.logger.Info("YakPhone APNs VoIP push sent", "caller", callerNumber, "apns_id", apnsID)
+	return nil
 }
 
 // Start runs the SIP registration and reconnect loop until ctx is canceled.
@@ -384,9 +443,12 @@ func (g *Gateway) HandleIncomingCall(call IncomingCall) {
 		return
 	}
 	sess := g.currentSession()
-	if sess == nil || !sess.isRegistered() {
+	if (sess == nil || !sess.isRegistered()) && !cfg.HasYakPush() {
 		g.logger.Warn("SIP gateway not registered; skipping incoming call bridge", "device_id", call.DeviceID, "caller", call.Caller)
 		return
+	}
+	if sess != nil && !sess.isRegistered() {
+		sess = nil
 	}
 
 	g.callMu.Lock()
@@ -460,8 +522,11 @@ func (g *Gateway) TestCall(ctx context.Context) error {
 		return errors.New("SIP gateway is disabled")
 	}
 	sess := g.currentSession()
-	if sess == nil || !sess.isRegistered() {
+	if (sess == nil || !sess.isRegistered()) && !cfg.HasYakPush() {
 		return errors.New("SIP gateway is not registered")
+	}
+	if sess != nil && !sess.isRegistered() {
+		sess = nil
 	}
 	g.callMu.Lock()
 	if g.activeCall != nil {
@@ -1424,8 +1489,9 @@ type bridgeCall struct {
 	routes       []string
 	incomingReq  *sipMessage
 
-	dtmfBufCh chan byte
-	media     CallMedia
+	dtmfBufCh  chan byte
+	media      CallMedia
+	gotAnyResp atomic.Bool
 
 	stopOnce sync.Once
 	doneCh   chan struct{}
@@ -1621,6 +1687,7 @@ func (bc *bridgeCall) waitInviteFinal(ctx context.Context, cseq uint32, branch s
 			bc.sendCancel(cseq, branch)
 			return nil, errors.New("SIP INVITE ring timeout")
 		case resp := <-ch:
+			bc.gotAnyResp.Store(true)
 			if resp.StatusCode < 200 {
 				continue
 			}
@@ -1743,7 +1810,7 @@ func (bc *bridgeCall) runIncomingBridge() {
 	}()
 
 	display := fmt.Sprintf("[%s] %s", bc.info.DeviceLabel, bc.incoming.Caller)
-	answered, err := bc.sendSIPInvite(ctx, display)
+	answered, err := bc.sendSIPInviteWithWakeFallback(ctx, display, bc.incoming.Caller, display, bc.callID)
 	cancel()
 	<-ringWatchDone
 
@@ -1918,10 +1985,10 @@ loop:
 
 func (bc *bridgeCall) runTestCall() {
 	defer bc.cleanup()
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 
-	answered, err := bc.sendSIPInvite(ctx, "VoCat 测试来电")
+	answered, err := bc.sendSIPInviteWithWakeFallback(ctx, "VoCat 测试来电", "VoCat", "VoCat 测试来电", "test-"+randomHex(6))
 	if err != nil || !answered {
 		return
 	}
@@ -1935,6 +2002,100 @@ func (bc *bridgeCall) runTestCall() {
 	case <-timer.C:
 		bc.sendDialogBYE()
 	}
+}
+
+func (bc *bridgeCall) wakeAndWaitSession(ctx context.Context, callerNumber, callerName, pushCallID string, waitTimeout time.Duration) (*sipSession, error) {
+	cfg := bc.gateway.currentConfig()
+	if !cfg.HasYakPush() {
+		return nil, errors.New("SIP client is not registered")
+	}
+	pushCtx, pushCancel := context.WithTimeout(ctx, 8*time.Second)
+	err := bc.gateway.sendYakIncomingPush(pushCtx, cfg, callerNumber, callerName, pushCallID)
+	pushCancel()
+	if err != nil {
+		return nil, err
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, waitTimeout)
+	defer waitCancel()
+	waitDone := make(chan *sipSession, 1)
+	go func() {
+		waitDone <- bc.gateway.waitForClientRegister(waitCtx)
+	}()
+
+	select {
+	case <-bc.doneCh:
+		waitCancel()
+		return nil, errors.New("call canceled")
+	case <-ctx.Done():
+		waitCancel()
+		return nil, ctx.Err()
+	case sess := <-waitDone:
+		if sess == nil {
+			return nil, errors.New("timed out waiting for YakPhone to register after VoIP push")
+		}
+		bc.session = sess
+		return sess, nil
+	}
+}
+
+func (bc *bridgeCall) sendSIPInviteWithWakeFallback(ctx context.Context, displayName, callerNumber, callerName, pushCallID string) (bool, error) {
+	cfg := bc.gateway.currentConfig()
+	if bc.session == nil || !bc.session.isRegistered() {
+		if _, err := bc.wakeAndWaitSession(ctx, callerNumber, callerName, pushCallID, 15*time.Second); err != nil {
+			return false, err
+		}
+		return bc.sendSIPInvite(ctx, displayName)
+	}
+
+	if !cfg.HasYakPush() {
+		return bc.sendSIPInvite(ctx, displayName)
+	}
+
+	// Client has an active registration, but iOS may have suspended the socket.
+	// If no provisional/final response arrives within 3 seconds, fall back to VoIP push.
+	bc.gotAnyResp.Store(false)
+	attemptCtx, attemptCancel := context.WithCancel(ctx)
+	defer attemptCancel()
+
+	wakeTriggered := make(chan struct{})
+	go func() {
+		t := time.NewTimer(3 * time.Second)
+		defer t.Stop()
+		select {
+		case <-attemptCtx.Done():
+			return
+		case <-bc.doneCh:
+			return
+		case <-t.C:
+			if !bc.gotAnyResp.Load() {
+				close(wakeTriggered)
+				attemptCancel()
+			}
+		}
+	}()
+
+	answered, err := bc.sendSIPInvite(attemptCtx, displayName)
+	if answered || bc.gotAnyResp.Load() || ctx.Err() != nil {
+		return answered, err
+	}
+	select {
+	case <-bc.doneCh:
+		return false, err
+	default:
+	}
+
+	select {
+	case <-wakeTriggered:
+	default:
+		// First send failed immediately (e.g., closed TCP socket).
+	}
+
+	bc.gateway.logger.Info("SIP server client unresponsive; waking via YakPhone APNs VoIP push", "caller", callerNumber)
+	if _, wakeErr := bc.wakeAndWaitSession(ctx, callerNumber, callerName, pushCallID, 12*time.Second); wakeErr != nil {
+		return false, wakeErr
+	}
+	return bc.sendSIPInvite(ctx, displayName)
 }
 
 func (bc *bridgeCall) bridgeMediaLoop(direction string) {

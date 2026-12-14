@@ -2,6 +2,8 @@ package sipgateway
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,8 +16,9 @@ import (
 )
 
 const (
-	ConfigSettingKey   = "sip_gateway.config"
-	PasswordSettingKey = "sip_gateway.password"
+	ConfigSettingKey        = "sip_gateway.config"
+	PasswordSettingKey      = "sip_gateway.password"
+	YakPushSecretSettingKey = "sip_gateway.yak_push_secret"
 
 	DefaultServer          = "sip.linphone.org"
 	DefaultPort            = 5061
@@ -52,6 +55,10 @@ type Config struct {
 	RTPPortMin         int      `json:"rtp_port_min"`
 	RTPPortMax         int      `json:"rtp_port_max"`
 	RegisterExpires    int      `json:"register_expires"`
+	YakPushToken       string   `json:"yak_push_token"`
+	YakPushSecret      string   `json:"-"`
+	YakPushEnv         string   `json:"yak_push_env"`
+	YakPushEncrypt     bool     `json:"yak_push_encrypt"`
 }
 
 // ActiveCallStatus describes the active SIP-bridged call if any.
@@ -208,6 +215,27 @@ func NormalizeAndValidate(cfg Config) (Config, error) {
 		return cfg, errors.New("register expires must be between 60 and 3600 seconds")
 	}
 
+	cfg.YakPushToken = strings.ToLower(strings.TrimSpace(cfg.YakPushToken))
+	if cfg.YakPushToken != "" {
+		decoded, err := hex.DecodeString(cfg.YakPushToken)
+		if err != nil || len(decoded) == 0 {
+			return cfg, errors.New("YakPhone VoIP token must be valid hexadecimal")
+		}
+	}
+	cfg.YakPushEnv = strings.ToLower(strings.TrimSpace(cfg.YakPushEnv))
+	if cfg.YakPushEnv == "" {
+		cfg.YakPushEnv = "production"
+	}
+	if cfg.YakPushEnv != "production" && cfg.YakPushEnv != "development" {
+		return cfg, fmt.Errorf("unsupported YakPhone push environment %q", cfg.YakPushEnv)
+	}
+	cfg.YakPushSecret = strings.TrimSpace(cfg.YakPushSecret)
+	if cfg.YakPushSecret != "" {
+		if err := ValidateYakPushSecret(cfg.YakPushSecret); err != nil {
+			return cfg, err
+		}
+	}
+
 	if cfg.Enabled {
 		if cfg.Mode == ModeClient && cfg.Server == "" {
 			return cfg, errors.New("SIP server is required when gateway is enabled")
@@ -279,6 +307,20 @@ func normalizeSIPTarget(raw, defaultDomain string) string {
 // IsServerMode reports whether the gateway runs as an embedded SIP registrar/server.
 func (c Config) IsServerMode() bool {
 	return strings.EqualFold(c.Mode, ModeServer)
+}
+
+// HasYakPush reports whether direct YakPhone APNs VoIP push is configured in server mode.
+func (c Config) HasYakPush() bool {
+	return c.IsServerMode() && strings.TrimSpace(c.YakPushToken) != "" && strings.TrimSpace(c.YakPushSecret) != ""
+}
+
+// ValidateYakPushSecret verifies that secret is a strict Base64-encoded 32-byte key.
+func ValidateYakPushSecret(secret string) error {
+	raw, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(secret))
+	if err != nil || len(raw) != 32 {
+		return errors.New("YakPhone push_secret must be valid Base64 encoding exactly 32 bytes")
+	}
+	return nil
 }
 
 // EffectiveAuthUsername returns AuthUsername when set, otherwise Username.
@@ -357,7 +399,44 @@ func LoadConfig(ctx context.Context, database *store.Store) (Config, bool, error
 			hasPassword = true
 		}
 	}
+	if yakSetting, yakErr := database.AppSetting(ctx, YakPushSecretSettingKey); yakErr == nil && len(yakSetting.Value) > 0 {
+		var secret string
+		if json.Unmarshal(yakSetting.Value, &secret) == nil && strings.TrimSpace(secret) != "" {
+			cfg.YakPushSecret = strings.TrimSpace(secret)
+		}
+	} else if yakErr != nil && !errors.Is(yakErr, store.ErrNotFound) {
+		return cfg, false, yakErr
+	}
 	return cfg, hasPassword, nil
+}
+
+// SaveYakPushSecret persists or clears the sensitive YakPhone push_secret.
+func SaveYakPushSecret(ctx context.Context, database *store.Store, newSecret *string, clear bool) error {
+	if database == nil {
+		return errors.New("store is required")
+	}
+	if clear {
+		if err := database.DeleteAppSetting(ctx, YakPushSecretSettingKey); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		return nil
+	}
+	if newSecret != nil && strings.TrimSpace(*newSecret) != "" {
+		trimmed := strings.TrimSpace(*newSecret)
+		if err := ValidateYakPushSecret(trimmed); err != nil {
+			return err
+		}
+		raw, err := json.Marshal(trimmed)
+		if err != nil {
+			return err
+		}
+		return database.UpsertAppSetting(ctx, store.AppSetting{
+			Key:       YakPushSecretSettingKey,
+			Value:     raw,
+			Sensitive: true,
+		})
+	}
+	return nil
 }
 
 // SaveConfig validates and persists the SIP gateway configuration and optional password update.

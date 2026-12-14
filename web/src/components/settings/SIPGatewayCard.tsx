@@ -42,6 +42,10 @@ interface SIPGatewayConfigDTO {
   rtpPortMin: number;
   rtpPortMax: number;
   registerExpires: number;
+  yakPushToken?: string;
+  yakPushEnv?: "production" | "development";
+  yakPushEncrypt?: boolean;
+  hasYakPushSecret?: boolean;
 }
 
 interface SIPGatewayActiveCall {
@@ -92,6 +96,12 @@ interface SIPGatewayForm {
   rtpPortMin: string;
   rtpPortMax: string;
   registerExpires: string;
+  yakPushToken: string;
+  yakPushSecret: string;
+  hasYakPushSecret: boolean;
+  clearYakPushSecret: boolean;
+  yakPushEnv: "production" | "development";
+  yakPushEncrypt: boolean;
 }
 
 const DEFAULT_FORM: SIPGatewayForm = {
@@ -117,6 +127,12 @@ const DEFAULT_FORM: SIPGatewayForm = {
   rtpPortMin: "",
   rtpPortMax: "",
   registerExpires: "300",
+  yakPushToken: "",
+  yakPushSecret: "",
+  hasYakPushSecret: false,
+  clearYakPushSecret: false,
+  yakPushEnv: "production",
+  yakPushEncrypt: false,
 };
 
 const LABEL_CLASS = "text-xs font-bold uppercase tracking-wider text-gray-500";
@@ -146,6 +162,12 @@ function formFromDTO(cfg: SIPGatewayConfigDTO): SIPGatewayForm {
     rtpPortMin: cfg.rtpPortMin > 0 ? String(cfg.rtpPortMin) : "",
     rtpPortMax: cfg.rtpPortMax > 0 ? String(cfg.rtpPortMax) : "",
     registerExpires: String(cfg.registerExpires || 300),
+    yakPushToken: cfg.yakPushToken || "",
+    yakPushSecret: "",
+    hasYakPushSecret: cfg.hasYakPushSecret === true,
+    clearYakPushSecret: false,
+    yakPushEnv: cfg.yakPushEnv === "development" ? "development" : "production",
+    yakPushEncrypt: cfg.yakPushEncrypt === true,
   };
 }
 
@@ -177,6 +199,7 @@ export function SIPGatewayCard({
   const [reconnecting, setReconnecting] = useState(false);
   const [testingCall, setTestingCall] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [yakJsonText, setYakJsonText] = useState("");
 
   const patch = (next: Partial<SIPGatewayForm>) => setForm((prev) => ({ ...prev, ...next }));
 
@@ -245,9 +268,16 @@ export function SIPGatewayCard({
         rtpPortMin: Number.isFinite(rtpPortMin) ? rtpPortMin : 0,
         rtpPortMax: Number.isFinite(rtpPortMax) ? rtpPortMax : 0,
         registerExpires: Number.isFinite(registerExpires) ? registerExpires : 300,
+        yakPushToken: form.yakPushToken.trim(),
+        clearYakPushSecret: form.clearYakPushSecret,
+        yakPushEnv: form.yakPushEnv,
+        yakPushEncrypt: form.yakPushEncrypt,
       };
       if (form.password.trim() !== "") {
         body.password = form.password;
+      }
+      if (form.yakPushSecret.trim() !== "") {
+        body.yakPushSecret = form.yakPushSecret.trim();
       }
       const data = await api<SIPGatewayResponse>("/settings/sip-gateway", {
         method: "PUT",
@@ -292,7 +322,35 @@ export function SIPGatewayCard({
   };
 
   const isServer = form.mode === "server";
+  const hasYakPushConfigured = isServer && form.yakPushToken.trim() !== "" && (form.hasYakPushSecret || form.yakPushSecret.trim() !== "");
   const badge = statusMeta(status.state, form.mode, t);
+
+  const onApplyYakJson = (raw: string) => {
+    setYakJsonText(raw);
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{")) return;
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const next: Partial<SIPGatewayForm> = {};
+      if (typeof parsed.token === "string" && parsed.token.trim()) {
+        next.yakPushToken = parsed.token.trim();
+      }
+      if (typeof parsed.push_secret === "string" && parsed.push_secret.trim()) {
+        next.yakPushSecret = parsed.push_secret.trim();
+        next.clearYakPushSecret = false;
+      }
+      if (parsed.environment === "development" || parsed.environment === "production") {
+        next.yakPushEnv = parsed.environment;
+      }
+      if (Object.keys(next).length > 0) {
+        patch(next);
+        setYakJsonText("");
+        message.success(t("已解析 YakPhone 推送凭据，请点击“保存网关配置”生效"));
+      }
+    } catch {
+      // Wait for complete JSON paste.
+    }
+  };
   const deviceOptions = [
     { value: "", label: t("自动选择首个在线设备") },
     ...(devices ?? []).map((d) => ({
@@ -384,7 +442,7 @@ export function SIPGatewayCard({
                     variant="primary"
                     plain
                     loading={testingCall}
-                    disabled={status.state !== "registered"}
+                    disabled={status.state !== "registered" && !hasYakPushConfigured}
                     onClick={() => void onTestCall()}
                     icon={<PhoneRegular />}
                   >
@@ -620,6 +678,102 @@ export function SIPGatewayCard({
             title={t("仅转发指定设备的来电")}
             hint={t("关闭时转发全部设备的 VoWiFi 与蜂窝来电。")}
           />
+
+          {isServer ? (
+            <div className="space-y-4 rounded-xl border border-gray-200/80 bg-gray-50/60 p-4 dark:border-white/10 dark:bg-white/[0.03]">
+              <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <div className="text-sm font-semibold text-gray-800 dark:text-gray-100">
+                    {t("YakPhone 自建来电推送（APNs 锁屏唤醒，选填）")}
+                  </div>
+                  <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                    {t("直连 Apple APNs 唤醒后台/锁屏中的 YakPhone，无需中继服务器或 Pro 订阅。")}
+                  </p>
+                </div>
+                {hasYakPushConfigured ? (
+                  <Tag type="success">{t("已配置推送")}</Tag>
+                ) : null}
+              </div>
+
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>{t("快捷导入：粘贴 YakPhone 导出的推送 JSON")}</label>
+                <Input
+                  value={yakJsonText}
+                  onChange={(e) => onApplyYakJson(e.target.value)}
+                  placeholder='{"token":"...","push_secret":"...","environment":"production",...}'
+                  className="font-mono text-xs"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="space-y-1">
+                  <label className={LABEL_CLASS}>{t("Yak VoIP Token")}</label>
+                  <Input
+                    value={form.yakPushToken}
+                    onChange={(e) => patch({ yakPushToken: e.target.value })}
+                    placeholder={t("64 位十六进制 VoIP token")}
+                    className="font-mono"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label className={LABEL_CLASS}>{t("Yak Push Secret")}</label>
+                    {form.hasYakPushSecret && !form.clearYakPushSecret ? (
+                      <button
+                        type="button"
+                        onClick={() => patch({ clearYakPushSecret: true, yakPushSecret: "" })}
+                        className="inline-flex items-center gap-1 text-[11px] text-red-500 hover:underline"
+                      >
+                        <DeleteRegular className="h-3 w-3" />
+                        {t("清除密钥")}
+                      </button>
+                    ) : null}
+                  </div>
+                  <PasswordInput
+                    value={form.yakPushSecret}
+                    onChange={(yakPushSecret) => patch({ yakPushSecret, clearYakPushSecret: false })}
+                    placeholder={
+                      form.clearYakPushSecret
+                        ? t("保存后将清除已存密钥")
+                        : form.hasYakPushSecret
+                          ? t("已保存密钥，留空保持不变")
+                          : t("粘贴 32 字节 Base64 push_secret")
+                    }
+                    autoComplete="new-password"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="space-y-1">
+                  <label className={LABEL_CLASS}>{t("APNs 推送环境")}</label>
+                  <Select
+                    value={form.yakPushEnv}
+                    onChange={(val) => patch({ yakPushEnv: val as SIPGatewayForm["yakPushEnv"] })}
+                    options={[
+                      { value: "production", label: "production (App Store)" },
+                      { value: "development", label: "development (Sandbox)" },
+                    ]}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-4 rounded-xl bg-white/80 px-4 py-3 dark:bg-white/5">
+                  <div>
+                    <div className="text-sm font-medium text-gray-800 dark:text-gray-100">
+                      {t("启用 AES-256-GCM 载荷加密")}
+                    </div>
+                    <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                      {t("使用 push_secret 对推送来电号码进行端到端加密。")}
+                    </p>
+                  </div>
+                  <Switch
+                    checked={form.yakPushEncrypt}
+                    onChange={(yakPushEncrypt) => patch({ yakPushEncrypt })}
+                    ariaLabel={t("启用 AES-256-GCM 载荷加密")}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
 
           {/* 高级媒体设置（默认折叠） */}
           <div className="border-t border-gray-200 pt-4 dark:border-white/10">
