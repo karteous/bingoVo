@@ -43,10 +43,11 @@ type IncomingCall struct {
 
 // DeviceBrief describes a device available for outbound SIP dialing.
 type DeviceBrief struct {
-	ID        string
-	Name      string
-	Online    bool
-	Transport string
+	ID           string
+	Name         string
+	Online       bool
+	Transport    string
+	SIPExtension string
 }
 
 // IncomingSMS describes an inbound cellular/VoWiFi SMS to forward to a SIP client.
@@ -59,6 +60,7 @@ type IncomingSMS struct {
 }
 
 type pendingSIPMessage struct {
+	deviceID    string
 	senderUser  string
 	displayName string
 	body        string
@@ -97,8 +99,9 @@ type Gateway struct {
 	statusMu sync.RWMutex
 	status   Status
 
-	sessionMu     sync.RWMutex
-	activeSession *sipSession
+	sessionMu      sync.RWMutex
+	activeSession  *sipSession
+	serverSessions map[string]*sipSession // key = strings.ToLower(username)
 
 	callMu     sync.Mutex
 	activeCall *bridgeCall
@@ -108,7 +111,7 @@ type Gateway struct {
 
 	yakPusher  *yakAPNsPusher
 	regWaitMu  sync.Mutex
-	regWaiters map[chan *sipSession]struct{}
+	regWaiters map[chan *sipSession]string
 
 	pendingSMSMu sync.Mutex
 	pendingSMS   []pendingSIPMessage
@@ -120,14 +123,15 @@ func New(backend Backend, logger *slog.Logger) *Gateway {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Gateway{
-		backend:     backend,
-		logger:      logger,
-		cfg:         DefaultConfig(),
-		status:      Status{State: "disabled"},
-		reconfigCh:  make(chan struct{}, 1),
-		reconnectCh: make(chan struct{}, 1),
-		yakPusher:   newYakAPNsPusher(),
-		regWaiters:  make(map[chan *sipSession]struct{}),
+		backend:        backend,
+		logger:         logger,
+		cfg:            DefaultConfig(),
+		status:         Status{State: "disabled"},
+		serverSessions: make(map[string]*sipSession),
+		reconfigCh:     make(chan struct{}, 1),
+		reconnectCh:    make(chan struct{}, 1),
+		yakPusher:      newYakAPNsPusher(),
+		regWaiters:     make(map[chan *sipSession]string),
 	}
 }
 
@@ -164,6 +168,8 @@ func (g *Gateway) ApplyConfig(cfg Config) {
 			s.RegisteredAt = nil
 			s.LocalAddress = ""
 			s.RemoteAddress = ""
+			s.LastRemoteAddress = ""
+			s.LastSeenAt = nil
 		})
 	} else {
 		g.setStatus(func(s *Status) {
@@ -209,10 +215,100 @@ func (g *Gateway) closeActiveSession() {
 	g.sessionMu.Lock()
 	sess := g.activeSession
 	g.activeSession = nil
+	var extra []*sipSession
+	for k, s := range g.serverSessions {
+		if s != nil && s != sess {
+			extra = append(extra, s)
+		}
+		delete(g.serverSessions, k)
+	}
 	g.sessionMu.Unlock()
 	if sess != nil {
 		sess.Close()
 	}
+	for _, s := range extra {
+		s.Close()
+	}
+}
+
+func (g *Gateway) setServerSession(username string, sess *sipSession) {
+	key := strings.ToLower(strings.TrimSpace(username))
+	if key == "" {
+		return
+	}
+	g.sessionMu.Lock()
+	if g.serverSessions == nil {
+		g.serverSessions = make(map[string]*sipSession)
+	}
+	g.serverSessions[key] = sess
+	g.activeSession = sess
+	g.sessionMu.Unlock()
+}
+
+func (g *Gateway) clearServerSession(username string, sess *sipSession) {
+	key := strings.ToLower(strings.TrimSpace(username))
+	g.sessionMu.Lock()
+	if key != "" && g.serverSessions[key] == sess {
+		delete(g.serverSessions, key)
+	}
+	if g.activeSession == sess {
+		g.activeSession = nil
+		for _, other := range g.serverSessions {
+			if other != nil && other.isRegistered() {
+				g.activeSession = other
+				break
+			}
+		}
+	}
+	g.sessionMu.Unlock()
+}
+
+func (g *Gateway) deviceExtension(deviceID string) string {
+	if g.backend == nil || strings.TrimSpace(deviceID) == "" {
+		return ""
+	}
+	for _, d := range g.backend.ListDevices(context.Background()) {
+		if d.ID == deviceID {
+			return strings.TrimSpace(d.SIPExtension)
+		}
+	}
+	return ""
+}
+
+func (g *Gateway) sessionForDevice(deviceID string) *sipSession {
+	cfg := g.currentConfig()
+	if !cfg.IsServerMode() {
+		return g.currentSession()
+	}
+	ext := g.deviceExtension(deviceID)
+	g.sessionMu.RLock()
+	defer g.sessionMu.RUnlock()
+	if ext != "" {
+		return g.serverSessions[strings.ToLower(ext)]
+	}
+	if globalUser := strings.ToLower(strings.TrimSpace(cfg.Username)); globalUser != "" {
+		if sess := g.serverSessions[globalUser]; sess != nil {
+			return sess
+		}
+	}
+	if g.activeSession != nil && g.activeSession.deviceID == "" {
+		return g.activeSession
+	}
+	return nil
+}
+
+func (g *Gateway) sessionMatchesDevice(sess *sipSession, deviceID string) bool {
+	if sess == nil {
+		return false
+	}
+	if deviceID == "" {
+		return true
+	}
+	ext := g.deviceExtension(deviceID)
+	if ext != "" {
+		return strings.EqualFold(sess.username, ext) || sess.deviceID == deviceID
+	}
+	return sess.deviceID == "" || sess.deviceID == deviceID
 }
 
 func (g *Gateway) notifyClientRegistered(sess *sipSession) {
@@ -220,7 +316,10 @@ func (g *Gateway) notifyClientRegistered(sess *sipSession) {
 		return
 	}
 	g.regWaitMu.Lock()
-	for ch := range g.regWaiters {
+	for ch, waitDeviceID := range g.regWaiters {
+		if !g.sessionMatchesDevice(sess, waitDeviceID) {
+			continue
+		}
 		select {
 		case ch <- sess:
 		default:
@@ -229,7 +328,7 @@ func (g *Gateway) notifyClientRegistered(sess *sipSession) {
 	}
 	g.regWaitMu.Unlock()
 
-	pending := g.takePendingSMS()
+	pending := g.takePendingSMSForSession(sess)
 	if len(pending) > 0 {
 		go g.flushPendingSMS(sess, pending)
 	}
@@ -266,7 +365,7 @@ func (g *Gateway) HandleIncomingSMS(sms IncomingSMS) {
 	senderURI := fmt.Sprintf("sip:%s@%s", senderUser, formatURIHost(cfg.EffectiveDomain()))
 
 	go func() {
-		if sess := g.currentSession(); sess != nil && sess.isRegistered() {
+		if sess := g.sessionForDevice(sms.DeviceID); sess != nil && sess.isRegistered() {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			status, err := sess.sendServerIncomingSMS(ctx, senderUser, displayName, sms.Body)
 			cancel()
@@ -290,6 +389,7 @@ func (g *Gateway) HandleIncomingSMS(sms IncomingSMS) {
 		}
 
 		g.enqueuePendingSMS(pendingSIPMessage{
+			deviceID:    sms.DeviceID,
 			senderUser:  senderUser,
 			displayName: displayName,
 			body:        sms.Body,
@@ -316,7 +416,7 @@ func (g *Gateway) enqueuePendingSMS(msg pendingSIPMessage) {
 	g.pendingSMS = append([]pendingSIPMessage(nil), kept...)
 }
 
-func (g *Gateway) takePendingSMS() []pendingSIPMessage {
+func (g *Gateway) takePendingSMSForSession(sess *sipSession) []pendingSIPMessage {
 	now := time.Now()
 	g.pendingSMSMu.Lock()
 	defer g.pendingSMSMu.Unlock()
@@ -324,12 +424,18 @@ func (g *Gateway) takePendingSMS() []pendingSIPMessage {
 		return nil
 	}
 	var out []pendingSIPMessage
+	var remaining []pendingSIPMessage
 	for _, item := range g.pendingSMS {
-		if now.Sub(item.enqueuedAt) <= pendingSIPMessageTTL {
+		if now.Sub(item.enqueuedAt) > pendingSIPMessageTTL {
+			continue
+		}
+		if g.sessionMatchesDevice(sess, item.deviceID) {
 			out = append(out, item)
+		} else {
+			remaining = append(remaining, item)
 		}
 	}
-	g.pendingSMS = nil
+	g.pendingSMS = remaining
 	return out
 }
 
@@ -375,10 +481,10 @@ func (g *Gateway) flushPendingSMS(sess *sipSession, pending []pendingSIPMessage)
 	g.logger.Info("SIP server queued SMS delivered", "count", len(pending))
 }
 
-func (g *Gateway) waitForClientRegister(ctx context.Context) *sipSession {
+func (g *Gateway) waitForClientRegister(ctx context.Context, deviceID string) *sipSession {
 	ch := make(chan *sipSession, 1)
 	g.regWaitMu.Lock()
-	g.regWaiters[ch] = struct{}{}
+	g.regWaiters[ch] = deviceID
 	g.regWaitMu.Unlock()
 	defer func() {
 		g.regWaitMu.Lock()
@@ -608,7 +714,7 @@ func (g *Gateway) HandleIncomingCall(call IncomingCall) {
 	if !cfg.Enabled || !cfg.MatchesDevice(call.DeviceID) {
 		return
 	}
-	sess := g.currentSession()
+	sess := g.sessionForDevice(call.DeviceID)
 	if (sess == nil || !sess.isRegistered()) && !cfg.HasYakPush() {
 		g.logger.Warn("SIP gateway not registered; skipping incoming call bridge", "device_id", call.DeviceID, "caller", call.Caller)
 		return
@@ -651,7 +757,7 @@ func (g *Gateway) MaybeBridgeOutboundCall(deviceID, deviceLabel, transport, call
 	if !cfg.Enabled || !cfg.AutoBridgeOutbound {
 		return
 	}
-	sess := g.currentSession()
+	sess := g.sessionForDevice(deviceID)
 	if sess == nil || !sess.isRegistered() {
 		return
 	}
@@ -688,6 +794,16 @@ func (g *Gateway) TestCall(ctx context.Context) error {
 		return errors.New("SIP gateway is disabled")
 	}
 	sess := g.currentSession()
+	if (sess == nil || !sess.isRegistered()) && cfg.IsServerMode() {
+		g.sessionMu.RLock()
+		for _, candidate := range g.serverSessions {
+			if candidate != nil && candidate.isRegistered() {
+				sess = candidate
+				break
+			}
+		}
+		g.sessionMu.RUnlock()
+	}
 	if (sess == nil || !sess.isRegistered()) && !cfg.HasYakPush() {
 		return errors.New("SIP gateway is not registered")
 	}
@@ -766,6 +882,27 @@ func (g *Gateway) resolveDialDevice(ctx context.Context, hint string) (string, e
 		}
 	}
 	return "", errors.New("no online device available")
+}
+
+func (g *Gateway) resolveBoundOrIndexedDevice(ctx context.Context, boundDeviceID string, deviceIndex int) (string, error) {
+	if deviceIndex > 0 {
+		return g.resolveDialDeviceByIndex(ctx, deviceIndex)
+	}
+	if strings.TrimSpace(boundDeviceID) != "" {
+		if g.backend == nil {
+			return "", errors.New("backend unavailable")
+		}
+		for _, d := range g.backend.ListDevices(ctx) {
+			if d.ID == boundDeviceID {
+				if !d.Online {
+					return "", fmt.Errorf("device %s is offline", firstNonEmpty(d.Name, d.ID))
+				}
+				return d.ID, nil
+			}
+		}
+		return "", fmt.Errorf("device %s not found", boundDeviceID)
+	}
+	return g.resolveDialDeviceByIndex(ctx, 0)
 }
 
 func (g *Gateway) resolveDialDeviceByIndex(ctx context.Context, index int) (string, error) {
@@ -933,6 +1070,8 @@ type sipSession struct {
 	writeFn       func([]byte) error
 	isDatagram    bool
 	isServerSide  bool
+	username      string
+	deviceID      string
 	transport     string
 	localIP       net.IP
 	localPort     int
@@ -1205,11 +1344,19 @@ func (s *sipSession) transportLower() string {
 }
 
 func (s *sipSession) contactHeader() string {
-	return fmt.Sprintf("Contact: <sip:%s@%s;transport=%s>", s.cfg.Username, s.localAddrStr, s.transportLower())
+	user := s.cfg.Username
+	if s.isServerSide && s.username != "" {
+		user = s.username
+	}
+	return fmt.Sprintf("Contact: <sip:%s@%s;transport=%s>", user, s.localAddrStr, s.transportLower())
 }
 
 func (s *sipSession) aorURI() string {
-	return fmt.Sprintf("sip:%s@%s", s.cfg.Username, formatURIHost(s.cfg.EffectiveDomain()))
+	user := s.cfg.Username
+	if s.isServerSide && s.username != "" {
+		user = s.username
+	}
+	return fmt.Sprintf("sip:%s@%s", user, formatURIHost(s.cfg.EffectiveDomain()))
 }
 
 func (s *sipSession) writeRaw(data []byte) error {
@@ -1260,6 +1407,18 @@ func (s *sipSession) readLoop() {
 		}
 		s.handleIncomingPacket(msg)
 	}
+}
+
+func (s *sipSession) hasPendingTx(msg *sipMessage) bool {
+	if msg == nil || !msg.IsResponse {
+		return false
+	}
+	cseq, method := parseCSeq(msg.value("CSeq"))
+	key := txKey{callID: msg.value("Call-ID"), cseq: cseq, method: method}
+	s.txMu.Lock()
+	_, ok := s.txMap[key]
+	s.txMu.Unlock()
+	return ok
 }
 
 func (s *sipSession) handleIncomingPacket(msg *sipMessage) {
@@ -2316,7 +2475,7 @@ func (bc *bridgeCall) wakeAndWaitSession(ctx context.Context, callerNumber, call
 	defer waitCancel()
 	waitDone := make(chan *sipSession, 1)
 	go func() {
-		waitDone <- bc.gateway.waitForClientRegister(waitCtx)
+		waitDone <- bc.gateway.waitForClientRegister(waitCtx, bc.info.DeviceID)
 	}()
 
 	select {

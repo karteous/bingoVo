@@ -66,6 +66,8 @@ interface SIPGatewayStatusDTO {
   registeredAt?: string;
   localAddress?: string;
   remoteAddress?: string;
+  lastRemoteAddress?: string;
+  lastSeenAt?: string;
   activeCall?: SIPGatewayActiveCall;
 }
 
@@ -177,11 +179,19 @@ function formFromDTO(cfg: SIPGatewayConfigDTO): SIPGatewayForm {
   };
 }
 
-function statusMeta(state: SIPGatewayStatusDTO["state"], mode: SIPGatewayForm["mode"], t: (s: string) => string) {
+function statusMeta(
+  state: SIPGatewayStatusDTO["state"],
+  mode: SIPGatewayForm["mode"],
+  hasYakPush: boolean,
+  t: (s: string) => string,
+) {
   switch (state) {
     case "registered":
       return { type: "success" as const, label: mode === "server" ? t("手机已在线") : t("已注册") };
     case "connecting":
+      if (mode === "server" && hasYakPush) {
+        return { type: "info" as const, label: t("推送待机") };
+      }
       return { type: "warning" as const, label: mode === "server" ? t("等待手机注册") : t("连接中") };
     case "error":
       return { type: "danger" as const, label: t("连接异常") };
@@ -334,7 +344,18 @@ export function SIPGatewayCard({
     isServer &&
     ((form.yakPushToken.trim() !== "" && (form.hasYakPushSecret || form.yakPushSecret.trim() !== "")) ||
       form.yakAlertToken.trim() !== "");
-  const badge = statusMeta(status.state, form.mode, t);
+  const badge = statusMeta(status.state, form.mode, hasYakPushConfigured, t);
+
+  const remoteDisplay = (() => {
+    if (status.remoteAddress) return status.remoteAddress;
+    if (isServer && status.lastRemoteAddress) {
+      return `${status.lastRemoteAddress}（${hasYakPushConfigured ? t("推送待机") : t("已离线")}）`;
+    }
+    if (isServer && hasYakPushConfigured) {
+      return t("待机中（来电/短信将通过 APNs 唤醒）");
+    }
+    return "--";
+  })();
 
   const onApplyYakJson = (raw: string) => {
     setYakJsonText(raw);
@@ -343,15 +364,25 @@ export function SIPGatewayCard({
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
       const next: Partial<SIPGatewayForm> = {};
+      const filled: string[] = [];
       if (typeof parsed.token === "string" && parsed.token.trim()) {
         next.yakPushToken = parsed.token.trim();
+        filled.push("VoIP Token");
       }
-      if (typeof parsed.alert_token === "string" && parsed.alert_token.trim()) {
-        next.yakAlertToken = parsed.alert_token.trim();
+      const alertTok =
+        typeof parsed.alert_token === "string"
+          ? parsed.alert_token
+          : typeof parsed.alertToken === "string"
+            ? parsed.alertToken
+            : "";
+      if (alertTok.trim()) {
+        next.yakAlertToken = alertTok.trim();
+        filled.push("Alert Token");
       }
       if (typeof parsed.push_secret === "string" && parsed.push_secret.trim()) {
         next.yakPushSecret = parsed.push_secret.trim();
         next.clearYakPushSecret = false;
+        filled.push("Push Secret");
       }
       if (parsed.environment === "development" || parsed.environment === "production") {
         next.yakPushEnv = parsed.environment;
@@ -360,7 +391,8 @@ export function SIPGatewayCard({
         patch(next);
         setYakJsonText("");
         setShowYakImport(false);
-        message.success(t("已解析 YakPhone 推送凭据，请点击“保存网关配置”生效"));
+        const suffix = filled.length > 0 ? ` (${filled.join(" / ")})` : "";
+        message.success(`${t("已解析 YakPhone 推送凭据")}${suffix}，${t("请点击“保存网关配置”生效")}`);
       }
     } catch {
       // Wait for complete JSON paste.
@@ -432,7 +464,7 @@ export function SIPGatewayCard({
                       {isServer ? t("监听地址") : t("本机出口")}：<span className="font-mono">{status.localAddress || "--"}</span>
                     </span>
                     <span>
-                      {isServer ? t("已注册手机") : t("远端节点")}：<span className="font-mono">{status.remoteAddress || "--"}</span>
+                      {isServer ? t("已注册手机") : t("远端节点")}：<span className="font-mono">{remoteDisplay}</span>
                     </span>
                   </div>
                   {status.activeCall ? (
@@ -762,11 +794,12 @@ export function SIPGatewayCard({
                   <div className={LABEL_ROW_CLASS}>
                     <label className={LABEL_CLASS}>{t("快捷导入：粘贴 YakPhone 导出的推送 JSON")}</label>
                   </div>
-                  <Input
+                  <textarea
+                    rows={4}
                     value={yakJsonText}
                     onChange={(e) => onApplyYakJson(e.target.value)}
-                    placeholder='{"token":"...","push_secret":"...","environment":"production",...}'
-                    className="font-mono text-xs"
+                    placeholder='{"token":"...","alert_token":"...","push_secret":"...","environment":"production"}'
+                    className="w-full rounded-lg border border-[#dcdfe6] bg-white px-3 py-2 font-mono text-xs text-gray-800 outline-none transition focus:border-[#0064FF] dark:border-white/15 dark:bg-black/20 dark:text-gray-100"
                   />
                 </div>
               ) : null}
@@ -982,6 +1015,10 @@ export function SIPGatewayCard({
                   <div>
                     <strong>{t("短信收发：")}</strong>
                     {t("在手机 SIP App 直接给对方手机号发消息即可通过 SIM 卡发送短信（多卡同样支持「*1*手机号」「*2*手机号」）；收到新短信时也会按发件人手机号实时推送到手机。")}
+                  </div>
+                  <div>
+                    <strong>{t("多设备独立分机：")}</strong>
+                    {t("可在「设备管理 -> 配置」为每个设备设置独立 SIP 分机号（如 1001、1002），手机端使用对应分机号与上方密码注册后，拨号、短信与来电将自动绑定到该设备。")}
                   </div>
                 </>
               ) : (

@@ -303,6 +303,7 @@ export interface DeviceConfig {
   qmiProxyExecutable?: string;
   smsEnabled: boolean;
   vowifiEnabled: boolean;
+  sipExtension?: string;
 }
 
 export interface USBNetMode {

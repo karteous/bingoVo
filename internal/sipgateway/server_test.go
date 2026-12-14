@@ -159,8 +159,12 @@ func TestServerDigestAuthAndRegisterLifecycle(t *testing.T) {
 		t.Fatalf("expected 200 OK for valid REGISTER, got resp=%+v err=%v", respGood, err)
 	}
 	waitGatewayState(t, gw, "registered", 2*time.Second)
+	stReg := gw.Status()
+	if stReg.RemoteAddress == "" || stReg.LastRemoteAddress == "" || !strings.Contains(stReg.RemoteAddress, stReg.LastRemoteAddress) || stReg.LastSeenAt == nil {
+		t.Fatalf("expected RemoteAddress and LastRemoteAddress populated after REGISTER, got %+v", stReg)
+	}
 
-	// 4. Unregister (Expires: 0) -> 200 OK & gateway returns to connecting.
+	// 4. Unregister (Expires: 0) -> 200 OK & gateway returns to connecting, preserving LastRemoteAddress.
 	unregAuth := buildDigestAuthorizationHeader(ch, "1000", "s3cr3t", "REGISTER", regURI, "c3", 2)
 	unreg := buildSIPRequest("REGISTER", regURI, []string{
 		"Via: SIP/2.0/TCP 127.0.0.1:45001;branch=z9hG4bKreg4",
@@ -181,6 +185,13 @@ func TestServerDigestAuthAndRegisterLifecycle(t *testing.T) {
 		t.Fatalf("expected 200 OK for unregister, got resp=%+v err=%v", respUnreg, err)
 	}
 	waitGatewayState(t, gw, "connecting", 2*time.Second)
+	stUnreg := gw.Status()
+	if stUnreg.RemoteAddress != "" {
+		t.Fatalf("expected RemoteAddress cleared on unregister, got %q", stUnreg.RemoteAddress)
+	}
+	if stUnreg.LastRemoteAddress != stReg.LastRemoteAddress || stUnreg.LastSeenAt == nil {
+		t.Fatalf("expected LastRemoteAddress preserved after unregister, got %+v", stUnreg)
+	}
 }
 
 func TestServerDirectDialAndMultiCardPrefix(t *testing.T) {
@@ -611,6 +622,9 @@ func TestServerDirectSMSSendAndDedup(t *testing.T) {
 	if backend.sentSMS[1].deviceID != "dev2" || backend.sentSMS[1].phone != "+8613800138000" || backend.sentSMS[1].body != "hello from sim2" {
 		t.Fatalf("unexpected second SMS: %+v", backend.sentSMS[1])
 	}
+	if st := gw.Status(); st.LastRemoteAddress == "" || st.LastSeenAt == nil {
+		t.Fatalf("expected LastRemoteAddress recorded after MESSAGE, got %+v", st)
+	}
 }
 
 func TestServerIncomingSMSDeliveryAndQueue(t *testing.T) {
@@ -706,4 +720,195 @@ func TestServerIncomingSMSDeliveryAndQueue(t *testing.T) {
 		t.Fatalf("unexpected live MESSAGE: from=%q body=%q", liveMsg.value("From"), string(liveMsg.Body))
 	}
 	_, _ = conn.Write(buildSIPResponse(liveMsg, 200, "OK", "phone1", nil, nil))
+}
+
+func TestServerMultiDeviceExtensions(t *testing.T) {
+	port := reserveFreeLoopbackPort(t)
+	backend := &mockBackend{
+		devices: []DeviceBrief{
+			{ID: "dev1", Name: "SIM1", Online: true, Transport: "cellular", SIPExtension: "1001"},
+			{ID: "dev2", Name: "SIM2", Online: true, Transport: "cellular", SIPExtension: "1002"},
+		},
+		alive: true,
+	}
+	gw := New(backend, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go gw.Start(ctx)
+
+	gw.ApplyConfig(Config{
+		Enabled:       true,
+		Mode:          ModeServer,
+		ListenAddress: "127.0.0.1",
+		Network:       "ipv4",
+		Port:          port,
+		Domain:        "vocat",
+		Username:      "haus",
+		Password:      "pw123",
+	})
+	waitGatewayState(t, gw, "connecting", 3*time.Second)
+
+	registerExt := func(ext, contactPort string) (net.Conn, *bufio.Reader, digestChallenge) {
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", ext, err)
+		}
+		br := bufio.NewReader(conn)
+		regURI := "sip:vocat"
+		_, _ = conn.Write(buildSIPRequest("REGISTER", regURI, []string{
+			fmt.Sprintf("Via: SIP/2.0/TCP 127.0.0.1:%s;branch=z9hG4bKreg-%s-1", contactPort, ext),
+			"Max-Forwards: 70",
+			fmt.Sprintf("From: <sip:%s@vocat>;tag=t-%s", ext, ext),
+			fmt.Sprintf("To: <sip:%s@vocat>", ext),
+			fmt.Sprintf("Call-ID: reg-%s", ext),
+			"CSeq: 1 REGISTER",
+			fmt.Sprintf("Contact: <sip:%s@127.0.0.1:%s;transport=tcp>", ext, contactPort),
+		}, nil))
+		r401, err := readSIPMessage(br)
+		if err != nil || r401.StatusCode != 401 {
+			t.Fatalf("expected 401 for %s, got %+v err=%v", ext, r401, err)
+		}
+		ch, ok := selectDigestChallenge(r401)
+		if !ok {
+			t.Fatalf("expected digest challenge for %s", ext)
+		}
+		auth := buildDigestAuthorizationHeader(ch, ext, "pw123", "REGISTER", regURI, "cn-"+ext, 1)
+		_, _ = conn.Write(buildSIPRequest("REGISTER", regURI, []string{
+			fmt.Sprintf("Via: SIP/2.0/TCP 127.0.0.1:%s;branch=z9hG4bKreg-%s-2", contactPort, ext),
+			"Max-Forwards: 70",
+			fmt.Sprintf("From: <sip:%s@vocat>;tag=t-%s", ext, ext),
+			fmt.Sprintf("To: <sip:%s@vocat>", ext),
+			fmt.Sprintf("Call-ID: reg-%s", ext),
+			"CSeq: 2 REGISTER",
+			fmt.Sprintf("Contact: <sip:%s@127.0.0.1:%s;transport=tcp>", ext, contactPort),
+			auth,
+		}, nil))
+		r200, err := readSIPMessage(br)
+		if err != nil || r200.StatusCode != 200 {
+			t.Fatalf("expected 200 OK for %s, got %+v err=%v", ext, r200, err)
+		}
+		return conn, br, ch
+	}
+
+	conn1, br1, _ := registerExt("1001", "49101")
+	defer conn1.Close()
+	conn2, br2, ch2 := registerExt("1002", "49102")
+	defer conn2.Close()
+	waitGatewayState(t, gw, "registered", 2*time.Second)
+
+	// 1. Outbound SMS from 1002 -> routed to dev2.
+	msgURI := "sip:10086@vocat"
+	msgAuth := buildDigestAuthorizationHeader(ch2, "1002", "pw123", "MESSAGE", msgURI, "m2", 2)
+	_, _ = conn2.Write(buildSIPRequest("MESSAGE", msgURI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:49102;branch=z9hG4bKextmsg2",
+		"Max-Forwards: 70",
+		"From: <sip:1002@vocat>;tag=m2",
+		"To: <sip:10086@vocat>",
+		"Call-ID: ext-sms-2",
+		"CSeq: 1 MESSAGE",
+		"Content-Type: text/plain",
+		msgAuth,
+	}, []byte("ext2 sms")))
+	rMsg2, err := readSIPMessage(br2)
+	if err != nil || rMsg2.StatusCode != 200 {
+		t.Fatalf("expected 200 OK for ext2 SMS, got %+v err=%v", rMsg2, err)
+	}
+	backend.mu.Lock()
+	if len(backend.sentSMS) != 1 || backend.sentSMS[0].deviceID != "dev2" || backend.sentSMS[0].phone != "10086" {
+		backend.mu.Unlock()
+		t.Fatalf("expected SMS routed to dev2, got %+v", backend.sentSMS)
+	}
+	backend.mu.Unlock()
+
+	// 2. Outbound INVITE from 1002 -> routed to dev2.
+	phoneRTP, err := newRTPSession(net.ParseIP("127.0.0.1"), 0, 0)
+	if err != nil {
+		t.Fatalf("phoneRTP: %v", err)
+	}
+	defer phoneRTP.Close()
+	invURI := "sip:10086@vocat"
+	invAuth := buildDigestAuthorizationHeader(ch2, "1002", "pw123", "INVITE", invURI, "i2", 3)
+	_, _ = conn2.Write(buildSIPRequest("INVITE", invURI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:49102;branch=z9hG4bKextinv2",
+		"Max-Forwards: 70",
+		"From: <sip:1002@vocat>;tag=i2",
+		"To: <sip:10086@vocat>",
+		"Call-ID: ext-inv-2",
+		"CSeq: 1 INVITE",
+		"Contact: <sip:1002@127.0.0.1:49102;transport=tcp>",
+		"Content-Type: application/sdp",
+		invAuth,
+	}, phoneRTP.offerSDP(net.ParseIP("127.0.0.1"))))
+	for {
+		r, err := readSIPMessage(br2)
+		if err != nil {
+			t.Fatalf("read INVITE resp: %v", err)
+		}
+		if r.StatusCode == 200 {
+			break
+		}
+	}
+	_, _ = conn2.Write(buildSIPRequest("ACK", invURI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:49102;branch=z9hG4bKextack2",
+		"Max-Forwards: 70",
+		"From: <sip:1002@vocat>;tag=i2",
+		"To: <sip:10086@vocat>",
+		"Call-ID: ext-inv-2",
+		"CSeq: 1 ACK",
+	}, nil))
+	_, _ = conn2.Write(buildSIPRequest("BYE", invURI, []string{
+		"Via: SIP/2.0/TCP 127.0.0.1:49102;branch=z9hG4bKextbye2",
+		"Max-Forwards: 70",
+		"From: <sip:1002@vocat>;tag=i2",
+		"To: <sip:10086@vocat>",
+		"Call-ID: ext-inv-2",
+		"CSeq: 2 BYE",
+	}, nil))
+	rBye, err := readSIPMessage(br2)
+	if err != nil || rBye.StatusCode != 200 {
+		t.Fatalf("expected 200 OK for BYE, got %+v err=%v", rBye, err)
+	}
+	backend.mu.Lock()
+	if len(backend.dialed) != 1 || backend.dialed[0] != "dev2:10086" {
+		backend.mu.Unlock()
+		t.Fatalf("expected dialed dev2:10086, got %+v", backend.dialed)
+	}
+	backend.mu.Unlock()
+
+	// 3. Inbound SMS for dev1 goes only to 1001; inbound SMS for dev2 goes only to 1002.
+	gw.HandleIncomingSMS(IncomingSMS{DeviceID: "dev1", Sender: "10010", Body: "for-dev1"})
+	gw.HandleIncomingSMS(IncomingSMS{DeviceID: "dev2", Sender: "10086", Body: "for-dev2"})
+	m1, err := readSIPMessage(br1)
+	if err != nil || m1.Method != "MESSAGE" || string(m1.Body) != "for-dev1" {
+		t.Fatalf("expected MESSAGE for-dev1 on conn1, got %+v err=%v", m1, err)
+	}
+	_, _ = conn1.Write(buildSIPResponse(m1, 200, "OK", "p1", nil, nil))
+	m2, err := readSIPMessage(br2)
+	if err != nil || m2.Method != "MESSAGE" || string(m2.Body) != "for-dev2" {
+		t.Fatalf("expected MESSAGE for-dev2 on conn2, got %+v err=%v", m2, err)
+	}
+	_, _ = conn2.Write(buildSIPResponse(m2, 200, "OK", "p2", nil, nil))
+
+	// 4. Wait for previous call cleanup before triggering incoming call on dev2.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if gw.Status().ActiveCall == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	gw.HandleIncomingCall(IncomingCall{
+		DeviceID:    "dev2",
+		DeviceLabel: "SIM2",
+		Caller:      "13900139000",
+		Transport:   "cellular",
+	})
+	inv2, err := readSIPMessage(br2)
+	if err != nil || inv2.Method != "INVITE" {
+		t.Fatalf("expected incoming INVITE on conn2, got %+v err=%v", inv2, err)
+	}
+	if !strings.Contains(inv2.value("To"), "sip:1002@vocat") {
+		t.Fatalf("expected To header <sip:1002@vocat>, got %q", inv2.value("To"))
+	}
+	_, _ = conn2.Write(buildSIPResponse(inv2, 486, "Busy Here", "p2", nil, nil))
 }

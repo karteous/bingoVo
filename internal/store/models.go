@@ -44,6 +44,41 @@ type Device struct {
 	UpdatedAt          time.Time
 }
 
+// SIPExtension returns the optional per-device SIP extension stored in Extra.
+func (d Device) SIPExtension() string {
+	if len(d.Extra) == 0 {
+		return ""
+	}
+	var extra map[string]any
+	if err := json.Unmarshal(d.Extra, &extra); err != nil {
+		return ""
+	}
+	raw, _ := extra["sip_extension"].(string)
+	return strings.TrimSpace(raw)
+}
+
+// SetSIPExtension updates or clears the per-device SIP extension inside Extra while preserving other fields.
+func (d *Device) SetSIPExtension(ext string) error {
+	extra := make(map[string]any)
+	if len(d.Extra) > 0 {
+		if err := json.Unmarshal(d.Extra, &extra); err != nil || extra == nil {
+			extra = make(map[string]any)
+		}
+	}
+	trimmed := strings.TrimSpace(ext)
+	if trimmed == "" {
+		delete(extra, "sip_extension")
+	} else {
+		extra["sip_extension"] = trimmed
+	}
+	encoded, err := json.Marshal(extra)
+	if err != nil {
+		return err
+	}
+	d.Extra = encoded
+	return nil
+}
+
 type DeviceRuntime struct {
 	DeviceID          string
 	Running           bool

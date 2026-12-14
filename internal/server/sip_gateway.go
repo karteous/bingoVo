@@ -290,10 +290,11 @@ func (b *serverSIPBackend) ListDevices(ctx context.Context) []sipgateway.DeviceB
 			}
 		}
 		out = append(out, sipgateway.DeviceBrief{
-			ID:        cfg.ID,
-			Name:      firstNonEmpty(cfg.Name, cfg.ID),
-			Online:    online,
-			Transport: transport,
+			ID:           cfg.ID,
+			Name:         firstNonEmpty(cfg.Name, cfg.ID),
+			Online:       online,
+			Transport:    transport,
+			SIPExtension: cfg.SIPExtension(),
 		})
 	}
 	return out

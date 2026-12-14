@@ -1,8 +1,14 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"vocat/internal/store"
 )
 
 func TestSIPGatewaySettingsAPI(t *testing.T) {
@@ -117,5 +123,83 @@ func TestSIPGatewaySettingsAPI(t *testing.T) {
 	cfg, _ = data["config"].(map[string]any)
 	if cfg["yak_alert_token"] != "46b2ce7c465ed8cbae27bdff5180ca9ca321b2d29a5b245190ebfe0033aa731c" {
 		t.Fatalf("unexpected yak_alert_token: %#v", cfg["yak_alert_token"])
+	}
+}
+
+func TestDeviceSIPExtensionAPI(t *testing.T) {
+	test := newSettingsAPITest(t)
+	ctx := context.Background()
+
+	deviceRequest := func(method, target, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		if !test.server.routeDeviceAPI(rec, req) {
+			t.Fatalf("routeDeviceAPI did not handle %s %s", method, target)
+		}
+		return rec
+	}
+
+	if err := test.server.store.UpsertDevice(ctx, store.Device{
+		ID:            "dev1",
+		Name:          "SIM1",
+		DeviceType:    store.DeviceTypePCIeEC20EC25,
+		DeviceBackend: "at",
+		ESIMTransport: "at",
+		Extra:         json.RawMessage(`{"custom_key":"keep-me"}`),
+	}); err != nil {
+		t.Fatalf("upsert dev1: %v", err)
+	}
+	if err := test.server.store.UpsertDevice(ctx, store.Device{
+		ID:            "dev2",
+		Name:          "SIM2",
+		DeviceType:    store.DeviceTypePCIeEC20EC25,
+		DeviceBackend: "at",
+		ESIMTransport: "at",
+	}); err != nil {
+		t.Fatalf("upsert dev2: %v", err)
+	}
+
+	// 1. Save valid sip_extension and verify Extra custom_key is preserved.
+	rec := deviceRequest(http.MethodPut, "/api/devices/dev1", `{"config":{"id":"dev1","name":"SIM1","sip_extension":"1001"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT dev1 status = %d, body = %s", rec.Code, rec.Body)
+	}
+	data, _ := decodeSettingsResponse(t, rec)["data"].(map[string]any)
+	cfg, _ := data["config"].(map[string]any)
+	if cfg["sip_extension"] != "1001" {
+		t.Fatalf("expected sip_extension=1001, got %#v", cfg["sip_extension"])
+	}
+	stored, err := test.server.store.Device(ctx, "dev1")
+	if err != nil {
+		t.Fatalf("reload dev1: %v", err)
+	}
+	if stored.SIPExtension() != "1001" {
+		t.Fatalf("stored SIPExtension = %q, want 1001", stored.SIPExtension())
+	}
+	var extraMap map[string]any
+	if err := json.Unmarshal(stored.Extra, &extraMap); err != nil || extraMap["custom_key"] != "keep-me" {
+		t.Fatalf("expected custom_key preserved in Extra, got %s", string(stored.Extra))
+	}
+
+	// 2. Invalid sip_extension -> 400 Bad Request.
+	rec = deviceRequest(http.MethodPut, "/api/devices/dev2", `{"config":{"id":"dev2","name":"SIM2","sip_extension":"1002@bad"}}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid sip_extension, got %d body=%s", rec.Code, rec.Body)
+	}
+
+	// 3. Duplicate sip_extension -> 409 Conflict.
+	rec = deviceRequest(http.MethodPut, "/api/devices/dev2", `{"config":{"id":"dev2","name":"SIM2","sip_extension":"1001"}}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate sip_extension, got %d body=%s", rec.Code, rec.Body)
+	}
+
+	// 4. Distinct sip_extension -> 200 OK.
+	rec = deviceRequest(http.MethodPut, "/api/devices/dev2", `{"config":{"id":"dev2","name":"SIM2","sip_extension":"1002"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT dev2 status = %d, body = %s", rec.Code, rec.Body)
 	}
 }

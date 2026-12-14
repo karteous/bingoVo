@@ -1677,5 +1677,15 @@ export const EN_DICT: Record<string, string> = {
   "端到端加密推送来电号码与短信内容": "End-to-end encrypt caller ID and SMS content",
   "短信收发：": "SMS messaging:",
   "在手机 SIP App 直接给对方手机号发消息即可通过 SIM 卡发送短信（多卡同样支持「*1*手机号」「*2*手机号」）；收到新短信时也会按发件人手机号实时推送到手机。": "Send a SIP message directly to a phone number to dispatch an SMS via SIM (or *1*number / *2*number for multi-SIM); incoming SMS are also pushed to your phone by sender number.",
+  "推送待机": "Push Standby",
+  "已离线": "Offline",
+  "待机中（来电/短信将通过 APNs 唤醒）": "Standby (APNs wakeup for calls & SMS)",
+  "已解析 YakPhone 推送凭据": "YakPhone push credentials parsed",
+  "请点击“保存网关配置”生效": "click Save Gateway Settings to apply",
+  "SIP 分机号（选填）": "SIP Extension (Optional)",
+  "例如 1001（留空则使用全局 SIP 账号）": "e.g. 1001 (leave blank to use global SIP account)",
+  "用于内置 SIP 服务器模式多设备独立登录（密码与 SIP 网关相同），该分机的拨号、短信与来电将自动绑定到此设备。": "Used in Built-in SIP Server mode to log in per device (shares the SIP gateway password); calls, SMS, and incoming alerts on this extension are bound to this device.",
+  "多设备独立分机：": "Per-device extensions:",
+  "可在「设备管理 -> 配置」为每个设备设置独立 SIP 分机号（如 1001、1002），手机端使用对应分机号与上方密码注册后，拨号、短信与来电将自动绑定到该设备。": "Set an optional SIP extension (e.g. 1001, 1002) in Devices -> Config to bind each device's calls, SMS, and incoming alerts to its own SIP login (using the same gateway password).",
 
 };

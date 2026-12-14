@@ -117,6 +117,23 @@ export function DeviceConfigTab({ editConfig, deviceStatus, saving, deleting, on
           <Field label={t("控制设备")}>
             <Input value={controlDevice || ""} disabled placeholder={t("由系统自动探测")} />
           </Field>
+          <Field label={t("SIP 分机号（选填）")}>
+            <Input
+              value={editConfig.sipExtension || ""}
+              onChange={(e) =>
+                onEditConfig({
+                  ...editConfig,
+                  sipExtension: e.target.value.replace(/[^a-zA-Z0-9_.-]/g, "").slice(0, 32),
+                })
+              }
+              maxLength={32}
+              placeholder={t("例如 1001（留空则使用全局 SIP 账号）")}
+              className="font-mono"
+            />
+            <p className="text-[11px] text-gray-500 dark:text-gray-400">
+              {t("用于内置 SIP 服务器模式多设备独立登录（密码与 SIP 网关相同），该分机的拨号、短信与来电将自动绑定到此设备。")}
+            </p>
+          </Field>
 		  {isReader ? <Field label="SIM PIN">
 			<Input type="password" value={editConfig.simPin || ""} onChange={(e) => onEditConfig({ ...editConfig, simPin: e.target.value })} maxLength={8} inputMode="numeric" placeholder={t("留空表示不修改；仅在 SIM 启用 PIN 时填写")} />
 		  </Field> : null}

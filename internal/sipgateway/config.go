@@ -75,13 +75,15 @@ type ActiveCallStatus struct {
 
 // Status is a read-only runtime snapshot of the SIP gateway.
 type Status struct {
-	Enabled       bool              `json:"enabled"`
-	State         string            `json:"state"` // disabled, connecting, registered, error
-	LastError     string            `json:"last_error,omitempty"`
-	RegisteredAt  *time.Time        `json:"registered_at,omitempty"`
-	LocalAddress  string            `json:"local_address,omitempty"`
-	RemoteAddress string            `json:"remote_address,omitempty"`
-	ActiveCall    *ActiveCallStatus `json:"active_call,omitempty"`
+	Enabled           bool              `json:"enabled"`
+	State             string            `json:"state"` // disabled, connecting, registered, error
+	LastError         string            `json:"last_error,omitempty"`
+	RegisteredAt      *time.Time        `json:"registered_at,omitempty"`
+	LocalAddress      string            `json:"local_address,omitempty"`
+	RemoteAddress     string            `json:"remote_address,omitempty"`
+	LastRemoteAddress string            `json:"last_remote_address,omitempty"`
+	LastSeenAt        *time.Time        `json:"last_seen_at,omitempty"`
+	ActiveCall        *ActiveCallStatus `json:"active_call,omitempty"`
 }
 
 // DefaultConfig returns sensible defaults tailored for IPv6 + sip.linphone.org.

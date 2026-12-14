@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,13 +32,19 @@ type sipServer struct {
 	udpMu       sync.Mutex
 	udpSessions map[string]*sipSession
 
-	activeMu       sync.Mutex
-	activeSess     *sipSession
-	activeExpires  time.Time
-	activeClientID string
+	activeMu      sync.Mutex
+	activeClients map[string]*registeredClient // key = strings.ToLower(username)
 
 	msgTxMu sync.Mutex
 	msgTx   map[string]*sipMessageTx
+}
+
+type registeredClient struct {
+	username      string
+	deviceID      string
+	remoteDisplay string
+	sess          *sipSession
+	expires       time.Time
 }
 
 type sipMessageTx struct {
@@ -87,10 +94,11 @@ func (g *Gateway) runServer(ctx context.Context, cfg Config) error {
 		tcpListener: ln,
 		udpConn:     udpConn,
 		listenPort:  port,
-		nonces:      make(map[string]time.Time),
-		conns:       make(map[net.Conn]struct{}),
-		udpSessions: make(map[string]*sipSession),
-		msgTx:       make(map[string]*sipMessageTx),
+		nonces:        make(map[string]time.Time),
+		conns:         make(map[net.Conn]struct{}),
+		udpSessions:   make(map[string]*sipSession),
+		activeClients: make(map[string]*registeredClient),
+		msgTx:         make(map[string]*sipMessageTx),
 	}
 
 	displayListen := fmt.Sprintf("%s (UDP+TCP)", formatHostPort(bindIP, port))
@@ -188,31 +196,24 @@ func (s *sipServer) validateNonce(nonce string) bool {
 
 func (s *sipServer) checkRegistrationExpiry() {
 	now := time.Now()
+	var expired []*registeredClient
 	s.activeMu.Lock()
-	sess := s.activeSess
-	exp := s.activeExpires
-	expired := sess != nil && !exp.IsZero() && now.After(exp)
-	if expired {
-		s.activeSess = nil
-		s.activeClientID = ""
-		s.activeExpires = time.Time{}
+	for key, client := range s.activeClients {
+		if client != nil && !client.expires.IsZero() && now.After(client.expires) {
+			expired = append(expired, client)
+			delete(s.activeClients, key)
+		}
 	}
 	s.activeMu.Unlock()
 
-	if expired {
-		sess.setRegistered(false)
-		s.gateway.sessionMu.Lock()
-		if s.gateway.activeSession == sess {
-			s.gateway.activeSession = nil
-		}
-		s.gateway.sessionMu.Unlock()
-		s.gateway.setStatus(func(st *Status) {
-			if st.Enabled && s.gateway.currentConfig().IsServerMode() {
-				st.State = "connecting"
-				st.RegisteredAt = nil
-				st.RemoteAddress = ""
+	if len(expired) > 0 {
+		for _, client := range expired {
+			if client.sess != nil {
+				client.sess.setRegistered(false)
 			}
-		})
+			s.gateway.clearServerSession(client.username, client.sess)
+		}
+		s.syncServerStatus()
 	}
 }
 
@@ -232,9 +233,7 @@ func (s *sipServer) serveUDP(ctx context.Context) error {
 			continue
 		}
 		if msg.IsResponse {
-			s.udpMu.Lock()
-			sess := s.udpSessions[srcAddr.String()]
-			s.udpMu.Unlock()
+			sess := s.findUDPSessionForResponse(srcAddr, msg)
 			if sess != nil {
 				sess.handleIncomingPacket(msg)
 			}
@@ -292,22 +291,39 @@ func (s *sipServer) handleTCPConn(ctx context.Context, conn net.Conn) {
 }
 
 func (s *sipServer) clearSessionIfActive(sess *sipSession) {
+	if sess == nil {
+		return
+	}
+	var removedUsers []string
 	s.activeMu.Lock()
-	wasActive := s.activeSess == sess
-	if wasActive {
-		s.activeSess = nil
-		s.activeClientID = ""
-		s.activeExpires = time.Time{}
+	for key, client := range s.activeClients {
+		if client != nil && client.sess == sess {
+			removedUsers = append(removedUsers, client.username)
+			delete(s.activeClients, key)
+		}
 	}
 	s.activeMu.Unlock()
 
-	if wasActive {
+	if len(removedUsers) > 0 {
 		sess.setRegistered(false)
-		s.gateway.sessionMu.Lock()
-		if s.gateway.activeSession == sess {
-			s.gateway.activeSession = nil
+		for _, u := range removedUsers {
+			s.gateway.clearServerSession(u, sess)
 		}
-		s.gateway.sessionMu.Unlock()
+		s.syncServerStatus()
+	}
+}
+
+func (s *sipServer) syncServerStatus() {
+	s.activeMu.Lock()
+	items := make([]*registeredClient, 0, len(s.activeClients))
+	for _, c := range s.activeClients {
+		if c != nil {
+			items = append(items, c)
+		}
+	}
+	s.activeMu.Unlock()
+
+	if len(items) == 0 {
 		s.gateway.setStatus(func(st *Status) {
 			if st.Enabled && s.gateway.currentConfig().IsServerMode() {
 				st.State = "connecting"
@@ -315,7 +331,113 @@ func (s *sipServer) clearSessionIfActive(sess *sipSession) {
 				st.RemoteAddress = ""
 			}
 		})
+		return
 	}
+
+	sort.Slice(items, func(i, j int) bool {
+		return strings.ToLower(items[i].username) < strings.ToLower(items[j].username)
+	})
+
+	parts := make([]string, 0, len(items))
+	for _, c := range items {
+		if len(items) == 1 {
+			if c.username != "" {
+				parts = append(parts, fmt.Sprintf("%s · %s", c.username, c.remoteDisplay))
+			} else {
+				parts = append(parts, c.remoteDisplay)
+			}
+		} else if c.username != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s)", c.username, c.remoteDisplay))
+		} else {
+			parts = append(parts, c.remoteDisplay)
+		}
+	}
+	remoteDisplay := strings.Join(parts, ", ")
+	now := time.Now().UTC()
+	s.gateway.setStatus(func(st *Status) {
+		st.State = "registered"
+		st.LastError = ""
+		if st.RegisteredAt == nil {
+			st.RegisteredAt = &now
+		}
+		st.RemoteAddress = remoteDisplay
+	})
+}
+
+func (s *sipServer) findUDPSessionForResponse(srcAddr net.Addr, msg *sipMessage) *sipSession {
+	prefix := srcAddr.String() + "|"
+	s.udpMu.Lock()
+	defer s.udpMu.Unlock()
+	var fallback *sipSession
+	for k, sess := range s.udpSessions {
+		if sess == nil || !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if fallback == nil {
+			fallback = sess
+		}
+		if sess.hasPendingTx(msg) {
+			return sess
+		}
+	}
+	return fallback
+}
+
+func (s *sipServer) findDialogSession(callID string, srcAddr net.Addr, transport string, existing *sipSession) *sipSession {
+	if existing != nil {
+		return existing
+	}
+	if callID != "" {
+		s.udpMu.Lock()
+		for _, sess := range s.udpSessions {
+			if sess == nil {
+				continue
+			}
+			sess.dialogMu.Lock()
+			_, has := sess.dialogs[callID]
+			sess.dialogMu.Unlock()
+			if has {
+				s.udpMu.Unlock()
+				return sess
+			}
+		}
+		s.udpMu.Unlock()
+
+		s.activeMu.Lock()
+		for _, client := range s.activeClients {
+			if client == nil || client.sess == nil {
+				continue
+			}
+			client.sess.dialogMu.Lock()
+			_, has := client.sess.dialogs[callID]
+			client.sess.dialogMu.Unlock()
+			if has {
+				s.activeMu.Unlock()
+				return client.sess
+			}
+		}
+		s.activeMu.Unlock()
+	}
+	if transport == "udp" && srcAddr != nil {
+		prefix := srcAddr.String() + "|"
+		s.udpMu.Lock()
+		for k, sess := range s.udpSessions {
+			if sess != nil && strings.HasPrefix(k, prefix) {
+				s.udpMu.Unlock()
+				return sess
+			}
+		}
+		s.udpMu.Unlock()
+	}
+	s.activeMu.Lock()
+	for _, client := range s.activeClients {
+		if client != nil && client.sess != nil {
+			s.activeMu.Unlock()
+			return client.sess
+		}
+	}
+	s.activeMu.Unlock()
+	return nil
 }
 
 func (s *sipServer) replyDirect(req *sipMessage, transport string, srcAddr net.Addr, conn net.Conn, status int, reason, localTag string, extraHeaders []string, body []byte) error {
@@ -337,25 +459,33 @@ func (s *sipServer) replyDirect(req *sipMessage, transport string, srcAddr net.A
 	return err
 }
 
-func (s *sipServer) getOrCreateSession(transport string, srcAddr net.Addr, conn net.Conn, existing *sipSession) *sipSession {
+func (s *sipServer) getOrCreateSession(transport string, srcAddr net.Addr, conn net.Conn, existing *sipSession, username, deviceID string) *sipSession {
 	if existing != nil {
+		if username != "" {
+			existing.username = username
+		}
+		existing.deviceID = deviceID
 		return existing
 	}
 	if transport == "udp" {
-		key := srcAddr.String()
+		key := srcAddr.String() + "|" + strings.ToLower(strings.TrimSpace(username))
 		s.udpMu.Lock()
 		defer s.udpMu.Unlock()
 		if sess := s.udpSessions[key]; sess != nil {
+			if username != "" {
+				sess.username = username
+			}
+			sess.deviceID = deviceID
 			return sess
 		}
-		sess := s.newClientSession("udp", srcAddr, nil)
+		sess := s.newClientSession("udp", srcAddr, nil, username, deviceID)
 		s.udpSessions[key] = sess
 		return sess
 	}
-	return s.newClientSession("tcp", srcAddr, conn)
+	return s.newClientSession("tcp", srcAddr, conn, username, deviceID)
 }
 
-func (s *sipServer) newClientSession(transport string, srcAddr net.Addr, conn net.Conn) *sipSession {
+func (s *sipServer) newClientSession(transport string, srcAddr net.Addr, conn net.Conn, username, deviceID string) *sipSession {
 	srcIP, srcPort := splitAddrIPPort(srcAddr)
 	localIP := localIPForPeer(conn, srcIP)
 	if localIP == nil || localIP.IsUnspecified() {
@@ -372,6 +502,8 @@ func (s *sipServer) newClientSession(transport string, srcAddr net.Addr, conn ne
 		conn:          conn,
 		isDatagram:    transport == "udp",
 		isServerSide:  true,
+		username:      username,
+		deviceID:      deviceID,
 		transport:     transport,
 		localIP:       localIP,
 		localPort:     s.listenPort,
@@ -420,17 +552,8 @@ func (s *sipServer) handleRequest(
 	case "ACK":
 		return existing
 	case "BYE", "CANCEL", "INFO":
-		sess := existing
-		if sess == nil && transport == "udp" {
-			s.udpMu.Lock()
-			sess = s.udpSessions[srcAddr.String()]
-			s.udpMu.Unlock()
-		}
-		if sess == nil {
-			s.activeMu.Lock()
-			sess = s.activeSess
-			s.activeMu.Unlock()
-		}
+		callID := strings.TrimSpace(req.value("Call-ID"))
+		sess := s.findDialogSession(callID, srcAddr, transport, existing)
 		if sess != nil {
 			sess.dispatchRequest(req)
 		} else {
@@ -438,14 +561,16 @@ func (s *sipServer) handleRequest(
 		}
 		return sess
 	case "REGISTER":
-		return s.handleRegister(req, transport, srcAddr, conn, existing)
+		return s.handleRegister(ctx, req, transport, srcAddr, conn, existing)
 	case "MESSAGE":
 		return s.handleMessage(ctx, req, transport, srcAddr, conn, existing)
 	case "INVITE":
-		if !s.authorizeRequest(req, transport, srcAddr, conn) {
+		authedUser, boundDeviceID, ok := s.authorizeRequest(ctx, req, transport, srcAddr, conn)
+		if !ok {
 			return existing
 		}
-		sess := s.getOrCreateSession(transport, srcAddr, conn, existing)
+		sess := s.getOrCreateSession(transport, srcAddr, conn, existing, authedUser, boundDeviceID)
+		s.recordClientSeen(sess, transport)
 		s.handleInvite(ctx, req, sess)
 		return sess
 	default:
@@ -454,30 +579,61 @@ func (s *sipServer) handleRequest(
 	}
 }
 
-func (s *sipServer) authorizeRequest(req *sipMessage, transport string, srcAddr net.Addr, conn net.Conn) bool {
+func (s *sipServer) authorizeRequest(ctx context.Context, req *sipMessage, transport string, srcAddr net.Addr, conn net.Conn) (authedUser, boundDeviceID string, ok bool) {
 	realm := s.cfg.EffectiveDomain()
-	expectedUser := s.cfg.EffectiveAuthUsername()
-	if verifyDigestAuthorization(req, expectedUser, s.cfg.Password, realm, s.validateNonce) {
-		return true
+	type authCandidate struct {
+		username string
+		deviceID string
+	}
+	var candidates []authCandidate
+	seen := make(map[string]struct{})
+	if s.gateway != nil && s.gateway.backend != nil {
+		for _, d := range s.gateway.backend.ListDevices(ctx) {
+			ext := strings.TrimSpace(d.SIPExtension)
+			if ext == "" {
+				continue
+			}
+			lower := strings.ToLower(ext)
+			if _, exists := seen[lower]; exists {
+				continue
+			}
+			seen[lower] = struct{}{}
+			candidates = append(candidates, authCandidate{username: ext, deviceID: d.ID})
+		}
+	}
+	globalUser := strings.TrimSpace(s.cfg.EffectiveAuthUsername())
+	if globalUser != "" {
+		lower := strings.ToLower(globalUser)
+		if _, exists := seen[lower]; !exists {
+			candidates = append(candidates, authCandidate{username: globalUser, deviceID: ""})
+		}
+	}
+	for _, c := range candidates {
+		if verifyDigestAuthorization(req, c.username, s.cfg.Password, realm, s.validateNonce) {
+			return c.username, c.deviceID, true
+		}
 	}
 	nonce := s.issueNonce()
 	_ = s.replyDirect(req, transport, srcAddr, conn, 401, "Unauthorized", randomHex(8), []string{
 		buildDigestChallengeHeader(realm, nonce),
 	}, nil)
-	return false
+	return "", "", false
 }
 
 func (s *sipServer) handleRegister(
+	ctx context.Context,
 	req *sipMessage,
 	transport string,
 	srcAddr net.Addr,
 	conn net.Conn,
 	existing *sipSession,
 ) *sipSession {
-	if !s.authorizeRequest(req, transport, srcAddr, conn) {
+	authedUser, boundDeviceID, ok := s.authorizeRequest(ctx, req, transport, srcAddr, conn)
+	if !ok {
 		return existing
 	}
-	sess := s.getOrCreateSession(transport, srcAddr, conn, existing)
+	sess := s.getOrCreateSession(transport, srcAddr, conn, existing, authedUser, boundDeviceID)
+	s.recordClientSeen(sess, transport)
 
 	expires := parseRegisterExpires(req, s.cfg.RegisterExpires)
 	if expires == 0 {
@@ -485,7 +641,7 @@ func (s *sipServer) handleRegister(
 		_ = s.replyDirect(req, transport, srcAddr, conn, 200, "OK", sess.fromTag, []string{
 			"Expires: 0",
 		}, nil)
-		s.gateway.logger.Info("SIP client unregistered", "remote", sess.remoteAddrStr, "transport", strings.ToUpper(transport))
+		s.gateway.logger.Info("SIP client unregistered", "username", authedUser, "remote", sess.remoteAddrStr, "transport", strings.ToUpper(transport))
 		return sess
 	}
 
@@ -498,38 +654,46 @@ func (s *sipServer) handleRegister(
 	srcIP, srcPort := splitAddrIPPort(srcAddr)
 	contactURI := extractHeaderURI(req.value("Contact"))
 	if contactURI == "" {
-		contactURI = fmt.Sprintf("sip:%s@%s;transport=%s", s.cfg.Username, formatHostPort(ipStringOrEmpty(srcIP), srcPort), transport)
+		contactURI = fmt.Sprintf("sip:%s@%s;transport=%s", firstNonEmpty(authedUser, s.cfg.Username), formatHostPort(ipStringOrEmpty(srcIP), srcPort), transport)
 	}
 
 	sess.setPeerTarget(contactURI)
 	sess.setRegistered(true)
 
-	now := time.Now().UTC()
+	remoteDisplay := fmt.Sprintf("%s (%s)", sess.remoteAddrStr, strings.ToUpper(transport))
+	key := strings.ToLower(strings.TrimSpace(authedUser))
 	s.activeMu.Lock()
-	s.activeSess = sess
-	s.activeClientID = sess.remoteAddrStr
-	s.activeExpires = time.Now().Add(time.Duration(expires) * time.Second)
+	s.activeClients[key] = &registeredClient{
+		username:      authedUser,
+		deviceID:      boundDeviceID,
+		remoteDisplay: remoteDisplay,
+		sess:          sess,
+		expires:       time.Now().Add(time.Duration(expires) * time.Second),
+	}
 	s.activeMu.Unlock()
 
-	s.gateway.sessionMu.Lock()
-	s.gateway.activeSession = sess
-	s.gateway.sessionMu.Unlock()
+	s.gateway.setServerSession(authedUser, sess)
 	s.gateway.notifyClientRegistered(sess)
-
-	remoteDisplay := fmt.Sprintf("%s (%s)", sess.remoteAddrStr, strings.ToUpper(transport))
-	s.gateway.setStatus(func(st *Status) {
-		st.State = "registered"
-		st.LastError = ""
-		st.RegisteredAt = &now
-		st.RemoteAddress = remoteDisplay
-	})
-	s.gateway.logger.Info("SIP client registered", "remote", remoteDisplay, "contact", contactURI, "expires", expires)
+	s.syncServerStatus()
+	s.gateway.logger.Info("SIP client registered", "username", authedUser, "device_id", boundDeviceID, "remote", remoteDisplay, "contact", contactURI, "expires", expires)
 
 	_ = s.replyDirect(req, transport, srcAddr, conn, 200, "OK", sess.fromTag, []string{
 		fmt.Sprintf("Contact: <%s>;expires=%d", contactURI, expires),
 		fmt.Sprintf("Expires: %d", expires),
 	}, nil)
 	return sess
+}
+
+func (s *sipServer) recordClientSeen(sess *sipSession, transport string) {
+	if sess == nil || sess.remoteAddrStr == "" {
+		return
+	}
+	now := time.Now().UTC()
+	remoteDisplay := fmt.Sprintf("%s (%s)", sess.remoteAddrStr, strings.ToUpper(transport))
+	s.gateway.setStatus(func(st *Status) {
+		st.LastRemoteAddress = remoteDisplay
+		st.LastSeenAt = &now
+	})
 }
 
 func (s *sipServer) handleMessage(
@@ -540,10 +704,12 @@ func (s *sipServer) handleMessage(
 	conn net.Conn,
 	existing *sipSession,
 ) *sipSession {
-	if !s.authorizeRequest(req, transport, srcAddr, conn) {
+	authedUser, boundDeviceID, ok := s.authorizeRequest(ctx, req, transport, srcAddr, conn)
+	if !ok {
 		return existing
 	}
-	sess := s.getOrCreateSession(transport, srcAddr, conn, existing)
+	sess := s.getOrCreateSession(transport, srcAddr, conn, existing, authedUser, boundDeviceID)
+	s.recordClientSeen(sess, transport)
 
 	txKey := sipMessageTxKey(req)
 	now := time.Now()
@@ -580,7 +746,8 @@ func (s *sipServer) handleMessage(
 		_ = s.replyDirect(req, transport, srcAddr, conn, status, reason, tx.localTag, nil, nil)
 	}
 
-	deviceIndex, number, isSelf := parseServerSMSTarget(req.URI, req.value("To"), s.cfg.Username)
+	selfUser := firstNonEmpty(sess.username, s.cfg.Username)
+	deviceIndex, number, isSelf := parseServerSMSTarget(req.URI, req.value("To"), selfUser)
 	if isSelf {
 		s.msgTxMu.Lock()
 		tx.done = true
@@ -619,7 +786,7 @@ func (s *sipServer) handleMessage(
 		return sess
 	}
 
-	deviceID, err := s.gateway.resolveDialDeviceByIndex(ctx, deviceIndex)
+	deviceID, err := s.gateway.resolveBoundOrIndexedDevice(ctx, sess.deviceID, deviceIndex)
 	if err != nil {
 		s.gateway.logger.Warn("SIP server MESSAGE rejected (503 device unavailable)", "device_index", deviceIndex, "error", err)
 		finish(503, "Service Unavailable")
@@ -675,7 +842,8 @@ func (s *sipServer) handleInvite(ctx context.Context, req *sipMessage, sess *sip
 		return
 	}
 
-	deviceIndex, number, isSelf := parseServerDialTarget(req.URI, s.cfg.Username)
+	selfUser := firstNonEmpty(sess.username, s.cfg.Username)
+	deviceIndex, number, isSelf := parseServerDialTarget(req.URI, selfUser)
 	if isSelf {
 		sess.handleIncomingInvite(req)
 		return
@@ -694,7 +862,7 @@ func (s *sipSession) handleServerDirectInvite(ctx context.Context, req *sipMessa
 	sipCallID := strings.TrimSpace(req.value("Call-ID"))
 	s.gateway.logger.Info("SIP server direct INVITE received", "from", from, "number", number, "device_index", deviceIndex, "call_id", sipCallID)
 
-	deviceID, err := s.gateway.resolveDialDeviceByIndex(ctx, deviceIndex)
+	deviceID, err := s.gateway.resolveBoundOrIndexedDevice(ctx, s.deviceID, deviceIndex)
 	if err != nil {
 		s.gateway.logger.Warn("SIP server INVITE rejected (503 device unavailable)", "error", err)
 		_ = s.writeRaw(buildSIPResponse(req, 503, "Service Unavailable", s.fromTag, nil, nil))

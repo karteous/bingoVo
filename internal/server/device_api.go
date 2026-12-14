@@ -103,6 +103,7 @@ type deviceConfigPayload struct {
 	NetworkEnabled     bool   `json:"network_enabled"`
 	SMSEnabled         bool   `json:"sms_enabled"`
 	VoWiFiEnabled      bool   `json:"vowifi_enabled"`
+	SIPExtension       string `json:"sip_extension"`
 }
 
 func (payload deviceConfigPayload) toStoreDevice() store.Device {
@@ -371,6 +372,24 @@ func isValidModemIMEI(value string) bool {
 	return true
 }
 
+func isValidSIPExtension(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return true
+	}
+	if len(trimmed) > 32 {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func findDiscoveredDevice(devices []device.Device, config deviceConfigPayload) *device.Device {
 	isReader := store.NormalizeDeviceType(config.DeviceType) == store.DeviceTypeUSBSIMReader ||
 		strings.EqualFold(strings.TrimSpace(config.DeviceBackend), pcsc.HardwareKind)
@@ -562,6 +581,26 @@ func (s *Server) handleDevicePath(
 			next := payload.toStoreDevice()
 			if !isValidModemIMEI(next.ModemIMEI) {
 				writeError(w, http.StatusBadRequest, "invalid_modem_imei", "modem IMEI must be exactly 15 ASCII digits")
+				return true
+			}
+			sipExt := strings.TrimSpace(payload.SIPExtension)
+			if !isValidSIPExtension(sipExt) {
+				writeError(w, http.StatusBadRequest, "invalid_sip_extension", "SIP extension may contain only letters, digits, '_', '-', '.' (max 32 chars)")
+				return true
+			}
+			if sipExt != "" {
+				if existingDevices, listErr := s.store.ListDevices(r.Context()); listErr == nil {
+					for _, other := range existingDevices {
+						if other.ID != id && strings.EqualFold(other.SIPExtension(), sipExt) {
+							writeError(w, http.StatusConflict, "duplicate_sip_extension", "another device already uses this SIP extension")
+							return true
+						}
+					}
+				}
+			}
+			next.Extra = config.Extra
+			if err := next.SetSIPExtension(sipExt); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_device_config", err.Error())
 				return true
 			}
 			if !s.developerActive(r.Context()) {
@@ -2390,6 +2429,7 @@ func storedDeviceConfig(config store.Device) map[string]any {
 		"network_enabled":      config.NetworkEnabled,
 		"sms_enabled":          config.SMSEnabled,
 		"vowifi_enabled":       config.VoWiFiEnabled,
+		"sip_extension":        config.SIPExtension(),
 	}
 }
 
