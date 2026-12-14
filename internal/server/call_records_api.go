@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,8 +11,27 @@ import (
 	"strings"
 	"time"
 
+	"vocat/internal/phonebook"
 	"vocat/internal/store"
 )
+
+func enrichCallRecordsWithPhonebook(records []store.CallRecord) []map[string]any {
+	raw, err := json.Marshal(records)
+	if err != nil {
+		return []map[string]any{}
+	}
+	var items []map[string]any
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return []map[string]any{}
+	}
+	for _, item := range items {
+		num, _ := item["peer_number"].(string)
+		if info, ok := phonebook.Lookup(num); ok {
+			item["peer_info"] = info
+		}
+	}
+	return items
+}
 
 func (s *Server) routeCallRecordsAPI(w http.ResponseWriter, r *http.Request, cleanPath string) bool {
 	if cleanPath != "call-records" && !strings.HasPrefix(cleanPath, "call-records/") {
@@ -30,7 +50,7 @@ func (s *Server) routeCallRecordsAPI(w http.ResponseWriter, r *http.Request, cle
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to list call records")
 			return true
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"records": records}})
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"records": enrichCallRecordsWithPhonebook(records)}})
 		return true
 	}
 

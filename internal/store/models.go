@@ -215,11 +215,14 @@ type SMSMessage struct {
 	Status        string
 	Source        string
 	PartsTotal    int
-	DeliveryState string
-	Read          bool
-	Extra         json.RawMessage
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	DeliveryState  string
+	Read           bool
+	Category       string
+	CategorySource string
+	CategorizedAt  time.Time
+	Extra          json.RawMessage
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 type SMSFilter struct {
@@ -228,6 +231,7 @@ type SMSFilter struct {
 	ICCID     string
 	IMSI      string
 	Peer      string
+	Category  string
 	Since     time.Time
 	Until     time.Time
 	BeforeID  int64
@@ -265,6 +269,7 @@ type SMSContact struct {
 	LastSMSID     int64
 	UnreadCount   int
 	MessageCount  int
+	LastCategory  string
 }
 
 type LocalProxyConfig struct {

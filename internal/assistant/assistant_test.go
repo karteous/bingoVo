@@ -1,0 +1,271 @@
+package assistant
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"vocat/internal/classify"
+)
+
+func TestEndpoint(t *testing.T) {
+	cfg := DefaultConfig()
+	llm := classify.Config{Provider: classify.ProviderOpenAI, BaseURL: "https://ws-abc.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"}
+	got, err := cfg.Endpoint(llm)
+	want := "wss://ws-abc.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime"
+	if err != nil || got != want {
+		t.Fatalf("Endpoint = %q, %v; want %q", got, err, want)
+	}
+	cfg.URL = "wss://example.com/rt?model=x"
+	if got, _ := cfg.Endpoint(llm); got != "wss://example.com/rt?model=x" {
+		t.Fatalf("explicit URL = %q", got)
+	}
+	if _, err := DefaultConfig().Endpoint(classify.Config{Provider: classify.ProviderAnthropic}); err == nil {
+		t.Fatal("no error without a Bailian base URL")
+	}
+}
+
+func sine(rate, freq int, d time.Duration, amp float64) []byte {
+	n := int(float64(rate) * d.Seconds())
+	out := make([]byte, 0, 2*n)
+	for i := range n {
+		v := int16(amp * math.Sin(2*math.Pi*float64(freq)*float64(i)/float64(rate)))
+		out = append(out, byte(v), byte(uint16(v)>>8))
+	}
+	return out
+}
+
+func rms(pcm []byte) float64 {
+	sum := 0.0
+	for i := 0; i+1 < len(pcm); i += 2 {
+		v := float64(int16(uint16(pcm[i]) | uint16(pcm[i+1])<<8))
+		sum += v * v
+	}
+	return math.Sqrt(sum / float64(len(pcm)/2))
+}
+
+func TestDecimator(t *testing.T) {
+	d := newDecimator(24000)
+	var pass, stop []byte
+	in := sine(24000, 1000, time.Second, 10000)
+	for i := 0; i < len(in); i += 962 {
+		pass = append(pass, d.process(in[i:min(i+962, len(in))])...)
+	}
+	if len(pass) < 15990 || len(pass) > 16000 {
+		t.Fatalf("1 s at 24 kHz became %d bytes at 8 kHz", len(pass))
+	}
+	if r := rms(pass[1000:]); r < 6800 || r > 7300 {
+		t.Fatalf("1 kHz rms = %.0f, want about 7071", r)
+	}
+	d = newDecimator(24000)
+	stop = d.process(sine(24000, 6000, time.Second, 10000))
+	if r := rms(stop[1000:]); r > 300 {
+		t.Fatalf("6 kHz leaked with rms %.0f", r)
+	}
+	var u upsampler
+	if got := len(u.process(make([]byte, 320))); got != 640 {
+		t.Fatalf("upsampled 320 bytes to %d", got)
+	}
+}
+
+func TestStretcher(t *testing.T) {
+	in := sine(8000, 300, 500*time.Millisecond, 8000)
+	s := newStretcher(1.2)
+	out := s.process(in)
+	out = append(out, s.flush()...)
+	if len(out) == 0 || len(out) >= len(in) {
+		t.Fatalf("stretched len = %d, in len = %d", len(out), len(in))
+	}
+}
+
+type fakeLine struct {
+	in   chan []byte
+	done chan struct{}
+	once sync.Once
+
+	mu      sync.Mutex
+	played  []byte
+	flushes int
+	hungUp  bool
+	phases  []string
+	errs    []string
+	lines   []string
+}
+
+func newFakeLine() *fakeLine { return &fakeLine{in: make(chan []byte, 200), done: make(chan struct{})} }
+
+func (l *fakeLine) Frames() <-chan []byte { return l.in }
+func (l *fakeLine) Done() <-chan struct{} { return l.done }
+func (l *fakeLine) Play(p []byte)         { l.mu.Lock(); l.played = append(l.played, p...); l.mu.Unlock() }
+func (l *fakeLine) Flush()                { l.mu.Lock(); l.flushes++; l.mu.Unlock() }
+func (l *fakeLine) EndSpeech()            {}
+func (l *fakeLine) Queued() time.Duration { return 0 }
+func (l *fakeLine) Hangup(context.Context) error {
+	l.mu.Lock()
+	l.hungUp = true
+	l.mu.Unlock()
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+func (l *fakeLine) SetPhase(p string) { l.mu.Lock(); l.phases = append(l.phases, p); l.mu.Unlock() }
+func (l *fakeLine) SetError(e string) { l.mu.Lock(); l.errs = append(l.errs, e); l.mu.Unlock() }
+func (l *fakeLine) Transcript(role, text string, final bool) {
+	if !final {
+		return
+	}
+	l.mu.Lock()
+	l.lines = append(l.lines, role+":"+text)
+	l.mu.Unlock()
+}
+
+var fakeMu sync.Mutex
+
+func fakeRealtime(t *testing.T, gotAuth *string, gotAudio *int, update *map[string]any) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*gotAuth = r.Header.Get("Authorization")
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		ctx := r.Context()
+		ws.SetReadLimit(1 << 22)
+		send := func(e map[string]any) {
+			data, _ := json.Marshal(e)
+			_ = ws.Write(ctx, websocket.MessageText, data)
+		}
+		speak := func(text string, endCall bool) {
+			send(map[string]any{"type": "response.created"})
+			send(map[string]any{"type": "response.audio.delta", "delta": base64.StdEncoding.EncodeToString(sine(24000, 500, 300*time.Millisecond, 8000))})
+			send(map[string]any{"type": "response.audio_transcript.delta", "delta": text})
+			send(map[string]any{"type": "response.audio_transcript.done", "transcript": text})
+			if endCall {
+				send(map[string]any{"type": "response.function_call_arguments.done", "name": "end_call", "call_id": "call_1", "arguments": "{}"})
+			}
+			send(map[string]any{"type": "response.done", "response": map[string]any{"usage": map[string]any{"input_tokens": 10, "output_tokens": 5}}})
+		}
+		heard, hasInput := false, false
+		for {
+			_, data, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var e map[string]any
+			_ = json.Unmarshal(data, &e)
+			switch e["type"] {
+			case "session.update":
+				fakeMu.Lock()
+				*update = e
+				fakeMu.Unlock()
+				send(map[string]any{"type": "session.updated", "session": map[string]any{}})
+			case "conversation.item.create":
+				item := e["item"].(map[string]any)
+				if item["type"] == "message" {
+					content := item["content"].([]any)[0].(map[string]any)
+					hasInput = content["type"] == "input_text" && content["text"] != ""
+				}
+			case "response.create":
+				if !hasInput {
+					send(map[string]any{"type": "error", "error": map[string]any{"code": "invalid_request_error", "message": "Cannot create response without input, history, or instructions"}})
+					continue
+				}
+				speak("您好，我是机主的 AI 助理", false)
+			case "input_audio_buffer.append":
+				audio, _ := base64.StdEncoding.DecodeString(e["audio"].(string))
+				fakeMu.Lock()
+				*gotAudio += len(audio)
+				enough := *gotAudio >= 32000
+				fakeMu.Unlock()
+				if enough && !heard {
+					heard = true
+					send(map[string]any{"type": "input_audio_buffer.speech_started"})
+					send(map[string]any{"type": "conversation.item.input_audio_transcription.completed", "transcript": "我是快递，放门口可以吗"})
+					speak("好的，我会转告机主，再见", true)
+				}
+			}
+		}
+	}))
+}
+
+func TestTalk(t *testing.T) {
+	var auth string
+	var audio int
+	var update map[string]any
+	srv := fakeRealtime(t, &auth, &audio, &update)
+	defer srv.Close()
+	line := newFakeLine()
+	go func() {
+		for range 60 {
+			line.in <- make([]byte, 320)
+		}
+	}()
+	cfg := DefaultConfig()
+	cfg.Instructions = "快递放门口"
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ss, err := open(ctx, cfg, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api-ws/v1/realtime?model=m", "sk-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage, err := talk(ctx, cfg, ss, line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeMu.Lock()
+	defer fakeMu.Unlock()
+	if auth != "Bearer sk-test" {
+		t.Fatalf("Authorization = %q", auth)
+	}
+	session := update["session"].(map[string]any)
+	output := session["audio"].(map[string]any)["output"].(map[string]any)
+	if session["voice"] != cfg.Voice || output["voice"] != cfg.Voice {
+		t.Fatalf("voice not sent both ways")
+	}
+	if audio < 32000 || audio%640 != 0 {
+		t.Fatalf("sent %d bytes of 16 kHz audio", audio)
+	}
+	line.mu.Lock()
+	defer line.mu.Unlock()
+	if !line.hungUp {
+		t.Fatal("did not hang up after end_call")
+	}
+	if len(line.played) < 9000 || len(line.played) > 9700 {
+		t.Fatalf("played %d bytes", len(line.played))
+	}
+	if line.flushes != 1 {
+		t.Fatalf("flushes = %d, want 1", line.flushes)
+	}
+	if usage.InputTokens != 20 || usage.OutputTokens != 10 {
+		t.Fatalf("usage = %+v", usage)
+	}
+}
+
+func TestSummarize(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{
+				map[string]any{"message": map[string]string{"content": `{"caller":"顺丰快递员","purpose":"送快递","urgency":"中","callback":"不需要","category":"快递外卖","brief":"快递员送件"}`}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	a := &Agent{Client: classify.NewClient(), Log: slog.Default()}
+	llm := classify.Config{Provider: classify.ProviderOpenAI, BaseURL: srv.URL, Model: "qwen-plus", APIKey: "k"}
+	sum := a.summarize(context.Background(), llm, "张先生", []TranscriptLine{
+		{Role: RoleCaller, Text: "快递到了", Final: true},
+	})
+	if sum.Caller != "顺丰快递员" || sum.Category != "快递外卖" || sum.Urgency != "中" {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+}

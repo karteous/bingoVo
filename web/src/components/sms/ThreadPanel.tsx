@@ -1,7 +1,8 @@
 import type { KeyboardEvent, PointerEvent, RefObject, UIEvent } from "react";
-import { ArrowUpRegular, ChevronLeftRegular, DeleteRegular, DismissRegular, PersonRegular } from "@fluentui/react-icons";
+import { ArrowUpRegular, ChevronLeftRegular, CopyRegular, DeleteRegular, DismissRegular, InfoRegular, PersonRegular } from "@fluentui/react-icons";
 import { Button, EmptyState, Select, Spinner, type SelectOption } from "../ui";
 import { cx } from "../../lib/utils";
+import { categoryStyle } from "../../lib/smsCategories";
 import type { SMSMessage } from "../../types";
 import {
   messageBody,
@@ -48,6 +49,10 @@ export interface ThreadPanelProps {
   onMsgPointerDown: (m: SMSMessage, e: PointerEvent) => void;
   onMsgPointerMove: (e: PointerEvent) => void;
   onMsgPointerEnd: (e: PointerEvent) => void;
+  categories?: string[];
+  onChangeCategory?: (m: SMSMessage, category: string) => void;
+  onInspectClassification?: (m: SMSMessage) => void;
+  onCopyCode?: (code: string) => void;
 }
 
 function peerAvatarText(peer: string): string {
@@ -121,6 +126,10 @@ export function ThreadPanel(props: ThreadPanelProps) {
     onMsgPointerDown,
     onMsgPointerMove,
     onMsgPointerEnd,
+    categories = [],
+    onChangeCategory,
+    onInspectClassification,
+    onCopyCode,
   } = props;
 
   const subAccent = headerMeta.subscription
@@ -185,8 +194,15 @@ export function ThreadPanel(props: ThreadPanelProps) {
               <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-b from-gray-300 to-gray-400 text-xs font-semibold text-white dark:from-white/20 dark:to-white/10">
                 {avatarText || <PersonRegular className="text-sm" />}
               </div>
-              <div className="mt-1 max-w-full truncate text-[13px] font-semibold text-gray-900 dark:text-white">
-                {activeThread.peer}
+              <div className="mt-1 flex max-w-full items-center justify-center gap-1.5">
+                <span className="truncate text-[13px] font-semibold text-gray-900 dark:text-white">
+                  {activeThread.peer}
+                </span>
+                {activeThread.peerInfo?.tag ? (
+                  <span className="max-w-[140px] shrink-0 truncate rounded-full bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                    {activeThread.peerInfo.tag}
+                  </span>
+                ) : null}
               </div>
               <div className="max-w-full truncate text-[10px] text-gray-400">
                 {headerMeta.subscription ? headerMeta.subscription.label : fallbackSubtitle}
@@ -209,8 +225,24 @@ export function ThreadPanel(props: ThreadPanelProps) {
                 </div>
               ) : null}
               <div className="min-w-0">
-                <div className="truncate text-[15px] font-semibold tracking-tight text-gray-900 dark:text-white">
-                  {activeThread?.peer || t("请选择会话")}
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate text-[15px] font-semibold tracking-tight text-gray-900 dark:text-white">
+                    {activeThread?.peer || t("请选择会话")}
+                  </span>
+                  {activeThread?.peerInfo?.tag ? (
+                    <span
+                      className={cx(
+                        "shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium",
+                        activeThread.peerInfo.risk === "telemarketing" ||
+                          activeThread.peerInfo.risk === "virtual" ||
+                          activeThread.peerInfo.risk === "international"
+                          ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                          : "bg-sky-500/12 text-sky-700 dark:text-sky-300",
+                      )}
+                    >
+                      {activeThread.peerInfo.tag}
+                    </span>
+                  ) : null}
                 </div>
                 {activeThread && (headerMeta.subscription || headerMeta.deviceLabel) ? (
                   <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-gray-400">
@@ -348,6 +380,62 @@ export function ThreadPanel(props: ThreadPanelProps) {
                           <span className="tabular-nums">
                             {new Date(m.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                           </span>
+                          {!outbound ? (
+                            <>
+                              {m.verificationCode && onCopyCode ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onCopyCode(m.verificationCode!)}
+                                  className="inline-flex items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-700 transition hover:bg-cyan-500/20 dark:text-cyan-300"
+                                >
+                                  <CopyRegular className="text-[11px]" />
+                                  <span>{m.verificationCode}</span>
+                                </button>
+                              ) : null}
+                              {onChangeCategory && categories.length > 0 ? (
+                                <select
+                                  value={m.category || ""}
+                                  aria-label={t("修改分类")}
+                                  onChange={(e) => {
+                                    if (e.target.value) onChangeCategory(m, e.target.value);
+                                  }}
+                                  className={cx(
+                                    "cursor-pointer rounded-full border px-1.5 py-0.5 text-[10px] font-medium outline-none transition",
+                                    categoryStyle(m.category || "").chip,
+                                  )}
+                                >
+                                  <option value="" disabled>
+                                    {t("待分类")}
+                                  </option>
+                                  {categories.map((cat) => (
+                                    <option key={cat} value={cat}>
+                                      {cat}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : m.category ? (
+                                <span
+                                  className={cx(
+                                    "rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
+                                    categoryStyle(m.category).chip,
+                                  )}
+                                >
+                                  {m.category}
+                                </span>
+                              ) : null}
+                              {onInspectClassification ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onInspectClassification(m)}
+                                  title={t("分类依据")}
+                                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-gray-400 transition hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-white/10 dark:hover:text-gray-200"
+                                >
+                                  <InfoRegular className="text-[11px]" />
+                                  <span>{t("依据")}</span>
+                                </button>
+                              ) : null}
+                            </>
+                          ) : null}
                           {outbound && delivery === "delivered" ? (
                             <span className="font-medium text-emerald-500" title="已确认送达">
                               ✓✓

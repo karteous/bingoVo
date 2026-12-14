@@ -2,11 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, t
 import { useSearchParams } from "react-router-dom";
 import { ArrowDownloadRegular, ArrowSyncRegular, ComposeRegular, DeleteRegular } from "@fluentui/react-icons";
 import { SmsExportModal } from "../components/sms/SmsExportModal";
-import { ApiError, apiMessage } from "../api";
-import { Button, ErrorState, Select, Spinner, confirmDialog, message } from "../components/ui";
+import { ApiError, api, apiMessage } from "../api";
+import { Button, ErrorState, Modal, Select, Spinner, confirmDialog, message } from "../components/ui";
 import { usePolling } from "../lib/usePolling";
 import { cx } from "../lib/utils";
-import type { DeviceListItem, SMSMessage } from "../types";
+import type { ClassifierSettings, ClassifyLogItem, DeviceListItem, SMSMessage } from "../types";
+import { sourceLabel } from "../lib/smsCategories";
 import {
   analyzeSmsEncoding,
   deriveThread,
@@ -26,15 +27,17 @@ import {
 import {
   deleteMessage,
   deleteThread,
+  getMessageClassification,
   getThread,
   listContacts,
   listSmsDevices,
   sendSms,
+  updateMessageCategory,
   type DeleteThreadQuery,
   type SmsSendResult,
   type ThreadQuery,
 } from "../components/sms/smsApi";
-import { ContactList } from "../components/sms/ContactList";
+import { ContactList, type CategoryFilterOption } from "../components/sms/ContactList";
 import { ThreadPanel } from "../components/sms/ThreadPanel";
 import { tf, tl, useI18n } from "../lib/i18n";
 
@@ -106,6 +109,13 @@ export default function SmsPage() {
   const [composer, setComposer] = useState("");
   const [deletingMessageId, setDeletingMessageId] = useState<number | null>(null);
   const [deletingThreadKey, setDeletingThreadKey] = useState<string | null>(null);
+  const [selectedCategory, setSelectedCategory] = useState<string>("all");
+  const [categoryNames, setCategoryNames] = useState<string[]>([
+    "验证码", "账单交易", "快递物流", "营销推广", "推销骚扰", "运营商", "通知提醒", "个人消息", "其他",
+  ]);
+  const [inspectMsg, setInspectMsg] = useState<SMSMessage | null>(null);
+  const [inspectLogs, setInspectLogs] = useState<ClassifyLogItem[]>([]);
+  const [inspectLoading, setInspectLoading] = useState(false);
   const [actionTarget, setActionTarget] = useState<SmsActionTarget | null>(null);
   const [actionSheetOpen, setActionSheetOpen] = useState(false);
   const [canHover, setCanHover] = useState(false);
@@ -162,10 +172,28 @@ export default function SmsPage() {
     () => collectSubscriptionOptions(contacts, t("未识别号码"), iccidPhoneLookup),
     [contacts, iccidPhoneLookup, t],
   );
-  const filteredContacts = useMemo(
-    () => filterThreadsBySubscriptionAndQuery(contacts, selectedSubscription, searchQuery, iccidPhoneLookup),
-    [contacts, selectedSubscription, searchQuery, iccidPhoneLookup],
-  );
+  const categoryOptions = useMemo<CategoryFilterOption[]>(() => {
+    const counts = new Map<string, number>();
+    let unclassified = 0;
+    for (const c of contacts) {
+      if (c.lastCategory) counts.set(c.lastCategory, (counts.get(c.lastCategory) || 0) + 1);
+      else unclassified++;
+    }
+    const opts: CategoryFilterOption[] = [{ id: "all", label: t("全部"), count: contacts.length }];
+    for (const [cat, count] of counts.entries()) {
+      opts.push({ id: cat, label: cat, count });
+    }
+    if (unclassified > 0) {
+      opts.push({ id: "unclassified", label: t("待分类"), count: unclassified });
+    }
+    return opts;
+  }, [contacts, t]);
+  const filteredContacts = useMemo(() => {
+    const base = filterThreadsBySubscriptionAndQuery(contacts, selectedSubscription, searchQuery, iccidPhoneLookup);
+    if (selectedCategory === "all") return base;
+    if (selectedCategory === "unclassified") return base.filter((t) => !t.lastCategory);
+    return base.filter((t) => t.lastCategory === selectedCategory);
+  }, [contacts, selectedSubscription, selectedCategory, searchQuery, iccidPhoneLookup]);
   const activeThread = useMemo(() => contacts.find((t) => t.key === selectedKey) || null, [contacts, selectedKey]);
   const threadHeaderMeta = useMemo(
     () => resolveThreadHeaderMeta({ activeThread, selectedDevice, devices, iccidPhoneLookup }),
@@ -208,6 +236,39 @@ export default function SmsPage() {
     },
     [setSearchParams],
   );
+
+  useEffect(() => {
+    void api<ClassifierSettings>("/settings/classifier")
+      .then((res) => {
+        if (Array.isArray(res.categories) && res.categories.length > 0) {
+          setCategoryNames(res.categories.map((c) => c.name));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleInspectClassification = useCallback(async (m: SMSMessage) => {
+    setInspectMsg(m);
+    setInspectLogs([]);
+    setInspectLoading(true);
+    try {
+      const res = await getMessageClassification(m.id);
+      setInspectLogs(res.items || []);
+    } catch (e) {
+      message.error(apiMessage(e));
+    } finally {
+      setInspectLoading(false);
+    }
+  }, []);
+
+  const handleCopyCode = useCallback(async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      message.success(`已复制验证码：${code}`);
+    } catch {
+      message.warning(`验证码：${code}`);
+    }
+  }, []);
 
   const scrollToBottomNow = useCallback(() => {
     const scroll = () => {
@@ -306,6 +367,17 @@ export default function SmsPage() {
       if (id === contactReqId.current && !silent) setContactsLoadingState(false);
     }
   }, []);
+
+  const handleChangeCategory = useCallback(async (m: SMSMessage, category: string) => {
+    try {
+      const updated = await updateMessageCategory(m.id, category);
+      setMessagesState(messagesRef.current.map((item) => (item.id === m.id ? { ...item, ...updated } : item)));
+      void loadContacts(deviceRef.current, true);
+      message.success(`已修改分类为「${category}」`);
+    } catch (e) {
+      message.error(apiMessage(e));
+    }
+  }, [loadContacts]);
 
   const loadThreadFor = useCallback(async (thread: SmsThread | null, device: string, silent: boolean): Promise<boolean> => {
     if (!thread) {
@@ -797,6 +869,9 @@ export default function SmsPage() {
               onSelectDevice={(id) => void selectDevice(id)}
               selectedSubscription={selectedSubscription}
               subscriptionOptions={subscriptionOptions}
+              selectedCategory={selectedCategory}
+              categoryOptions={categoryOptions}
+              onSelectCategory={setSelectedCategory}
               totalThreadCount={contacts.length}
               iccidPhoneLookup={iccidPhoneLookup}
               onSelectSubscription={selectSubscription}
@@ -853,6 +928,10 @@ export default function SmsPage() {
               onMsgPointerDown={onMsgPointerDown}
               onMsgPointerMove={moveLongPress}
               onMsgPointerEnd={clearLongPress}
+              categories={categoryNames}
+              onChangeCategory={(m, cat) => void handleChangeCategory(m, cat)}
+              onInspectClassification={(m) => void handleInspectClassification(m)}
+              onCopyCode={(code) => void handleCopyCode(code)}
             />
           ) : null}
         </div>
@@ -877,6 +956,41 @@ export default function SmsPage() {
       {exportOpen && (
         <SmsExportModal devices={devices} defaultDeviceId={selectedDevice} onClose={() => setExportOpen(false)} />
       )}
+      {inspectMsg ? (
+        <Modal open title={t("短信分类依据")} onClose={() => setInspectMsg(null)}>
+          <div className="space-y-3 text-xs">
+            <div className="rounded-lg bg-gray-50 p-3 dark:bg-white/[0.05]">
+              <div className="font-semibold text-gray-800 dark:text-gray-100">
+                当前分类：{inspectMsg.category || "待分类"}（{sourceLabel[inspectMsg.categorySource || ""] || inspectMsg.categorySource || "待分类"}）
+              </div>
+              <div className="mt-1 whitespace-pre-wrap text-gray-600 dark:text-gray-300">
+                {inspectMsg.content || inspectMsg.body}
+              </div>
+            </div>
+            {inspectLoading ? (
+              <div className="py-4 text-center text-gray-400">{t("正在加载分类记录…")}</div>
+            ) : inspectLogs.length === 0 ? (
+              <div className="py-4 text-center text-gray-400">{t("暂无分类调用记录")}</div>
+            ) : (
+              <div className="max-h-72 space-y-2 overflow-y-auto">
+                {inspectLogs.map((log) => (
+                  <div key={log.id} className="space-y-1 rounded-lg border border-gray-200/80 p-3 dark:border-white/10">
+                    <div className="flex items-center justify-between font-semibold">
+                      <span>{log.error ? "调用失败" : log.category || "待分类"} · {sourceLabel[log.source] || log.source}</span>
+                      <span className="text-gray-400">{log.latencyMs > 0 ? `${log.latencyMs}ms` : ""}</span>
+                    </div>
+                    {log.rule ? <div className="text-gray-500">规则：{log.rule}</div> : null}
+                    {log.model ? <div className="text-gray-500">模型：{log.model} · 置信度 {Math.round(log.confidence * 100)}%</div> : null}
+                    {log.prompt ? <pre className="whitespace-pre-wrap break-all rounded bg-gray-50 p-2 text-[11px] dark:bg-white/[0.04]">发给模型（已脱敏）：{"\n"}{log.prompt}</pre> : null}
+                    {log.reply ? <pre className="whitespace-pre-wrap break-all rounded bg-gray-50 p-2 text-[11px] dark:bg-white/[0.04]">模型回复：{"\n"}{log.reply}</pre> : null}
+                    {log.error ? <div className="text-rose-500">错误：{log.error}</div> : null}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </Modal>
+      ) : null}
     </div>
   );
 }

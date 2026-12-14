@@ -826,6 +826,11 @@ func (s *Server) handleDevicePath(
 			return true
 		}
 		return s.handleCallMedia(w, r, config)
+	case "calls/assistant/answer", "calls/assistant/skip", "calls/assistant/takeover", "calls/assistant/listen":
+		if !s.requirePhysicalDevice(w, physicalPresent) {
+			return true
+		}
+		return s.handleCallAssistantAction(w, r, config, tail[2])
 	default:
 		return false
 	}

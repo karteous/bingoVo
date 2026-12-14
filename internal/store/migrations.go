@@ -629,6 +629,36 @@ func migrationStatements(version int) []string {
 				PRIMARY KEY (hardware_key, modem_record_id, iccid, imsi)
 			) WITHOUT ROWID`,
 		}
+	case 33:
+		return []string{
+			`ALTER TABLE sms_messages ADD COLUMN category TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE sms_messages ADD COLUMN category_source TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE sms_messages ADD COLUMN categorized_at INTEGER NOT NULL DEFAULT 0`,
+			`CREATE INDEX IF NOT EXISTS sms_messages_category_idx ON sms_messages(category, message_time DESC)`,
+			`CREATE TABLE IF NOT EXISTS sms_classify_logs (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				message_id INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL,
+				source TEXT NOT NULL DEFAULT '',
+				category TEXT NOT NULL DEFAULT '',
+				rule TEXT NOT NULL DEFAULT '',
+				provider TEXT NOT NULL DEFAULT '',
+				model TEXT NOT NULL DEFAULT '',
+				endpoint TEXT NOT NULL DEFAULT '',
+				system_prompt TEXT NOT NULL DEFAULT '',
+				user_prompt TEXT NOT NULL DEFAULT '',
+				reply TEXT NOT NULL DEFAULT '',
+				confidence REAL NOT NULL DEFAULT 0,
+				latency_ms INTEGER NOT NULL DEFAULT 0,
+				error TEXT NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX IF NOT EXISTS sms_classify_logs_msg_idx ON sms_classify_logs(message_id, id DESC)`,
+			`CREATE INDEX IF NOT EXISTS sms_classify_logs_time_idx ON sms_classify_logs(created_at DESC, id DESC)`,
+			`ALTER TABLE call_records ADD COLUMN handled_by TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE call_records ADD COLUMN transcript_json TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE call_records ADD COLUMN summary_json TEXT NOT NULL DEFAULT ''`,
+			`CREATE INDEX IF NOT EXISTS call_records_handled_idx ON call_records(handled_by, started_at DESC)`,
+		}
 	default:
 		return nil
 	}

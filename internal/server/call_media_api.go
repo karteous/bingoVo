@@ -37,6 +37,10 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config 
 		return true
 	}
 	transport := s.callTransport(config.ID)
+	if s.callAssistant != nil && s.callAssistant.IsMediaInUse(config.ID) {
+		writeError(w, http.StatusConflict, "call_media_in_use_by_assistant", "当前通话音频正由 AI 接听助手占用")
+		return true
+	}
 	callID := strings.TrimSpace(r.URL.Query().Get("call_id"))
 	if callID == "" || len(callID) > 256 {
 		writeError(w, http.StatusBadRequest, "invalid_call_id", "call_id is required")

@@ -752,7 +752,11 @@ func (s *Store) ListSMSContacts(ctx context.Context, filter SMSFilter) ([]SMSCon
 				) AS unread_count,
 				COUNT(*) OVER (
 					PARTITION BY m.hardware_key, m.subscription_key, m.peer
-				) AS message_count
+				) AS message_count,
+				COALESCE(FIRST_VALUE(NULLIF(m.category, '')) OVER (
+					PARTITION BY m.hardware_key, m.subscription_key, m.peer
+					ORDER BY CASE WHEN m.category <> '' THEN 0 ELSE 1 END, m.message_time DESC, m.id DESC
+				), '') AS last_category
 			FROM resolved m
 		)
 		SELECT
@@ -769,7 +773,8 @@ func (s *Store) ListSMSContacts(ctx context.Context, filter SMSFilter) ([]SMSCon
 			r.direction,
 			r.id,
 			r.unread_count,
-			r.message_count
+			r.message_count,
+			r.last_category
 		FROM ranked r
 		LEFT JOIN devices d ON d.id = r.resolved_device_id
 		LEFT JOIN card_policies cp ON r.iccid <> '' AND cp.iccid = r.iccid
@@ -793,6 +798,7 @@ func (s *Store) ListSMSContacts(ctx context.Context, filter SMSFilter) ([]SMSCon
 			&value.LocalPhone, &value.Peer, &value.DisplayName,
 			&value.LastMessage, &timestamp, &value.Direction,
 			&value.LastSMSID, &value.UnreadCount, &value.MessageCount,
+			&value.LastCategory,
 		); err != nil {
 			return nil, fmt.Errorf("scan SMS contact: %w", err)
 		}
@@ -809,12 +815,13 @@ const smsMessageSelect = `
 	SELECT id, message_id, device_id, modem_imei, iccid, imsi, local_phone,
 		peer, direction, body,
 		message_time, status, source, parts_total, delivery_state, is_read,
+		category, category_source, categorized_at,
 		extra_json, created_at, updated_at
 	FROM sms_messages`
 
 func scanSMSMessage(row rowScanner) (SMSMessage, error) {
 	var value SMSMessage
-	var messageTime, createdAt, updatedAt int64
+	var messageTime, categorizedAt, createdAt, updatedAt int64
 	var read int
 	var extra string
 	err := row.Scan(
@@ -822,7 +829,9 @@ func scanSMSMessage(row rowScanner) (SMSMessage, error) {
 		&value.ICCID, &value.IMSI, &value.LocalPhone,
 		&value.Peer, &value.Direction, &value.Body, &messageTime,
 		&value.Status, &value.Source, &value.PartsTotal,
-		&value.DeliveryState, &read, &extra, &createdAt, &updatedAt,
+		&value.DeliveryState, &read,
+		&value.Category, &value.CategorySource, &categorizedAt,
+		&extra, &createdAt, &updatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SMSMessage{}, ErrNotFound
@@ -831,6 +840,9 @@ func scanSMSMessage(row rowScanner) (SMSMessage, error) {
 		return SMSMessage{}, err
 	}
 	value.Read = read != 0
+	if categorizedAt > 0 {
+		value.CategorizedAt = time.Unix(categorizedAt, 0).UTC()
+	}
 	value.Extra = []byte(extra)
 	value.Timestamp = time.Unix(messageTime, 0).UTC()
 	value.CreatedAt = time.Unix(createdAt, 0).UTC()
@@ -860,6 +872,14 @@ func smsWhere(filter SMSFilter, prefix string) (string, []any) {
 	if filter.Peer != "" {
 		clauses = append(clauses, prefix+`peer = ?`)
 		args = append(args, filter.Peer)
+	}
+	switch filter.Category {
+	case "":
+	case "unclassified":
+		clauses = append(clauses, prefix+`direction IN ('inbound', 'received') AND `+prefix+`category = ''`)
+	default:
+		clauses = append(clauses, prefix+`category = ?`)
+		args = append(args, filter.Category)
 	}
 	if !filter.Since.IsZero() {
 		clauses = append(clauses, prefix+`message_time >= ?`)

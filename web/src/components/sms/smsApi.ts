@@ -90,3 +90,14 @@ export interface DeleteThreadQuery {
 export function deleteThread(q: DeleteThreadQuery): Promise<unknown> {
   return api(`/sms/thread${qs({ peer: q.peer, device_id: q.deviceId, modem_imei: q.modemImei, iccid: q.iccid, imsi: q.imsi })}`, { method: "DELETE" });
 }
+
+export function updateMessageCategory(id: number, category: string): Promise<SMSMessage> {
+  return api<SMSMessage>(`/sms/messages/${id}`, {
+    method: "PATCH",
+    body: { category },
+  });
+}
+
+export function getMessageClassification(id: number): Promise<{ items: import("../../types").ClassifyLogItem[] }> {
+  return api<{ items: import("../../types").ClassifyLogItem[] }>(`/sms/messages/${id}/classification`);
+}

@@ -13,8 +13,10 @@ import (
 	"strings"
 	"time"
 
+	"vocat/internal/classify"
 	"vocat/internal/developer"
 	"vocat/internal/device"
+	"vocat/internal/phonebook"
 	"vocat/internal/smsdecode"
 	"vocat/internal/store"
 	"vocat/internal/vowifi"
@@ -147,6 +149,10 @@ func (s *Server) routeSMSAPI(w http.ResponseWriter, r *http.Request, cleanPath s
 			s.handleSMSMessage(w, r, segments[2])
 			return true
 		}
+		if len(segments) == 4 && segments[0] == "sms" && segments[1] == "messages" && segments[3] == "classification" {
+			s.handleSMSMessageClassification(w, r, segments[2])
+			return true
+		}
 		return false
 	}
 	return true
@@ -158,6 +164,7 @@ func (s *Server) handleSMSContacts(w http.ResponseWriter, r *http.Request) {
 	}
 	deviceID := normalizeSMSDeviceFilter(r.URL.Query().Get("device_id"))
 	filter := s.smsStoreFilter(r.Context(), deviceID, "")
+	filter.Category = strings.TrimSpace(r.URL.Query().Get("category"))
 	filter.Limit = queryLimit(r, 100)
 	contacts, err := s.store.ListSMSContacts(r.Context(), filter)
 	if err != nil {
@@ -166,7 +173,8 @@ func (s *Server) handleSMSContacts(w http.ResponseWriter, r *http.Request) {
 	}
 	result := make([]map[string]any, 0, len(contacts))
 	for _, contact := range contacts {
-		result = append(result, map[string]any{
+		preview := smsdecode.Preview(contact.LastMessage)
+		item := map[string]any{
 			"device_id":      contact.DeviceID,
 			"device_name":    contact.DeviceName,
 			"modem_imei":     contact.ModemIMEI,
@@ -175,15 +183,20 @@ func (s *Server) handleSMSContacts(w http.ResponseWriter, r *http.Request) {
 			"local_phone":    contact.LocalPhone,
 			"peer":           contact.Peer,
 			"display_name":   contact.DisplayName,
-			"last_message":   smsdecode.Preview(contact.LastMessage),
-			"last_content":   smsdecode.Preview(contact.LastMessage),
+			"last_message":   preview,
+			"last_content":   preview,
 			"last_timestamp": contact.LastTimestamp,
 			"direction":      contact.Direction,
 			"last_type":      "sms",
 			"last_sms_id":    contact.LastSMSID,
 			"unread_count":   contact.UnreadCount,
 			"message_count":  contact.MessageCount,
-		})
+			"last_category":  contact.LastCategory,
+		}
+		if info, ok := phonebook.LookupSMS(contact.Peer, preview); ok {
+			item["peer_info"] = info
+		}
+		result = append(result, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": result})
 }
@@ -837,12 +850,18 @@ func imsSMSDeliveryState(result vowifi.SMSSubmitResult) string {
 }
 
 func (s *Server) handleSMSMessage(w http.ResponseWriter, r *http.Request, idText string) {
-	if !requireMethod(w, r, http.MethodDelete) {
+	if r.Method != http.MethodDelete && r.Method != http.MethodPatch {
+		w.Header().Set("Allow", "PATCH, DELETE")
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 		return
 	}
 	id, err := strconv.ParseInt(idText, 10, 64)
 	if err != nil || id < 1 {
 		writeError(w, http.StatusBadRequest, "invalid_sms_id", "SMS message ID must be a positive integer")
+		return
+	}
+	if r.Method == http.MethodPatch {
+		s.handleSMSMessagePatch(w, r, id)
 		return
 	}
 	message, err := s.store.SMSMessage(r.Context(), id)
@@ -1459,28 +1478,40 @@ func storedSMSResponse(message store.SMSMessage) map[string]any {
 	} else if strings.TrimSpace(body) == "" {
 		decodeStatus = "empty"
 	}
+	var categorizedAt any
+	if !message.CategorizedAt.IsZero() {
+		categorizedAt = message.CategorizedAt
+	}
+	verificationCode := ""
+	if message.Direction == "inbound" || message.Direction == "received" {
+		verificationCode = classify.ExtractCode(body)
+	}
 	return map[string]any{
-		"id":             message.ID,
-		"message_id":     message.MessageID,
-		"device_id":      message.DeviceID,
-		"modem_imei":     message.ModemIMEI,
-		"iccid":          message.ICCID,
-		"imsi":           message.IMSI,
-		"local_phone":    message.LocalPhone,
-		"peer":           message.Peer,
-		"direction":      message.Direction,
-		"body":           body,
-		"content":        body,
-		"decode_status":  decodeStatus,
-		"decode_error":   decodeError,
-		"sender":         ternaryString(message.Direction == "outbound", "", message.Peer),
-		"recipient":      ternaryString(message.Direction == "outbound", message.Peer, ""),
-		"type":           "sms",
-		"timestamp":      message.Timestamp,
-		"status":         message.Status,
-		"source":         message.Source,
-		"parts_total":    message.PartsTotal,
-		"delivery_state": message.DeliveryState,
+		"id":                message.ID,
+		"message_id":        message.MessageID,
+		"device_id":         message.DeviceID,
+		"modem_imei":        message.ModemIMEI,
+		"iccid":             message.ICCID,
+		"imsi":              message.IMSI,
+		"local_phone":       message.LocalPhone,
+		"peer":              message.Peer,
+		"direction":         message.Direction,
+		"body":              body,
+		"content":           body,
+		"decode_status":     decodeStatus,
+		"decode_error":      decodeError,
+		"sender":            ternaryString(message.Direction == "outbound", "", message.Peer),
+		"recipient":         ternaryString(message.Direction == "outbound", message.Peer, ""),
+		"type":              "sms",
+		"timestamp":         message.Timestamp,
+		"status":            message.Status,
+		"source":            message.Source,
+		"parts_total":       message.PartsTotal,
+		"delivery_state":    message.DeliveryState,
+		"category":          message.Category,
+		"category_source":   message.CategorySource,
+		"categorized_at":    categorizedAt,
+		"verification_code": verificationCode,
 	}
 }
 

@@ -9,7 +9,14 @@ import {
   type SubscriptionFilterOption,
 } from "./smsSubscription";
 import { timeLabel, type SmsThread } from "./smsText";
+import { categoryStyle } from "../../lib/smsCategories";
 import { tl, useI18n } from "../../lib/i18n";
+
+export interface CategoryFilterOption {
+  id: string;
+  label: string;
+  count: number;
+}
 
 export interface ContactListProps {
   isMobile: boolean;
@@ -19,6 +26,9 @@ export interface ContactListProps {
   onSelectDevice: (id: string) => void;
   selectedSubscription: string;
   subscriptionOptions: SubscriptionFilterOption[];
+  selectedCategory: string;
+  categoryOptions: CategoryFilterOption[];
+  onSelectCategory: (cat: string) => void;
   totalThreadCount: number;
   iccidPhoneLookup: ReadonlyMap<string, string>;
   onSelectSubscription: (id: string) => void;
@@ -56,6 +66,9 @@ export function ContactList(props: ContactListProps) {
     onSelectDevice,
     selectedSubscription,
     subscriptionOptions,
+    selectedCategory,
+    categoryOptions,
+    onSelectCategory,
     totalThreadCount,
     iccidPhoneLookup,
     onSelectSubscription,
@@ -90,6 +103,31 @@ export function ContactList(props: ContactListProps) {
             className="h-9 w-full rounded-xl bg-gray-100/90 pl-9 pr-3 text-sm text-gray-900 outline-none transition placeholder:text-gray-400 focus:ring-2 focus:ring-[#007AFF]/30 dark:bg-white/[0.08] dark:text-white dark:placeholder:text-gray-500"
           />
         </div>
+        {categoryOptions.length > 1 ? (
+          <div className="mt-2 flex max-h-20 flex-wrap items-center gap-1.5 overflow-y-auto pt-0.5">
+            {categoryOptions.map((opt) => {
+              const active = selectedCategory === opt.id;
+              const style = opt.id !== "all" && opt.id !== "unclassified" ? categoryStyle(opt.id) : null;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onSelectCategory(active && opt.id !== "all" ? "all" : opt.id)}
+                  className={cx(
+                    "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-all",
+                    active
+                      ? "border-[#007AFF]/40 bg-[#007AFF]/12 text-[#007AFF] dark:border-[#0A84FF]/40 dark:bg-[#0A84FF]/20 dark:text-[#64D2FF]"
+                      : "border-gray-200/80 bg-gray-50/70 text-gray-600 hover:bg-gray-100/80 dark:border-white/10 dark:bg-white/5 dark:text-gray-300 dark:hover:bg-white/10",
+                  )}
+                >
+                  {style ? <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", style.dot)} /> : null}
+                  <span>{opt.label}</span>
+                  <span className="font-mono text-[10px] opacity-70">{opt.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
         {showSubscriptionBar ? (
           <div
             role="tablist"
@@ -208,8 +246,35 @@ export function ContactList(props: ContactListProps) {
                     {/* Content */}
                     <div className="min-w-0 flex-1 border-b border-gray-100 pb-2.5 pt-0.5 dark:border-white/[0.07]">
                       <div className="flex items-baseline justify-between gap-2">
-                        <div className="truncate text-[15px] font-semibold tracking-tight text-gray-900 dark:text-white">
-                          {thread.peer}
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate text-[15px] font-semibold tracking-tight text-gray-900 dark:text-white">
+                            {thread.peer}
+                          </span>
+                          {thread.peerInfo?.tag ? (
+                            <span
+                              className={cx(
+                                "max-w-[110px] shrink-0 truncate rounded-full px-1.5 py-0.2 text-[10px] font-medium",
+                                thread.peerInfo.risk === "telemarketing" ||
+                                  thread.peerInfo.risk === "virtual" ||
+                                  thread.peerInfo.risk === "international"
+                                  ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                                  : "bg-sky-500/12 text-sky-700 dark:text-sky-300",
+                              )}
+                              title={thread.peerInfo.tag}
+                            >
+                              {thread.peerInfo.name || thread.peerInfo.tag}
+                            </span>
+                          ) : null}
+                          {thread.lastCategory ? (
+                            <span
+                              className={cx(
+                                "shrink-0 rounded-full border px-1.5 py-0.2 text-[10px] font-medium",
+                                categoryStyle(thread.lastCategory).chip,
+                              )}
+                            >
+                              {thread.lastCategory}
+                            </span>
+                          ) : null}
                         </div>
                         <div className="flex shrink-0 items-center gap-1 text-xs text-gray-400 dark:text-gray-500">
                           <span className="tabular-nums">{timeLabel(thread.lastTs)}</span>

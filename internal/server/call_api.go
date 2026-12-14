@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"vocat/internal/modem"
+	"vocat/internal/phonebook"
 	"vocat/internal/store"
 	"vocat/internal/vowifi"
 )
@@ -32,7 +34,7 @@ func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, config stor
 			return true
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
-			"device_id": config.ID, "transport": transport, "calls": calls,
+			"device_id": config.ID, "transport": transport, "calls": enrichCallsWithPhonebook(calls),
 		}})
 		return true
 	}
@@ -98,6 +100,7 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return true
 		}
+		s.callAssistant.CancelPending(config.ID)
 		callID = strings.TrimSpace(request.CallID)
 		number = strings.TrimSpace(request.Number)
 		command = "ATA"
@@ -109,6 +112,7 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return true
 		}
+		s.callAssistant.HangupIfActive(config.ID)
 		callID = strings.TrimSpace(request.CallID)
 		command = "ATH"
 	case "dtmf":
@@ -415,6 +419,24 @@ func validDialNumber(value string) bool {
 	return true
 }
 
+func enrichCallsWithPhonebook(calls []vowifi.Call) []map[string]any {
+	raw, err := json.Marshal(calls)
+	if err != nil {
+		return []map[string]any{}
+	}
+	var items []map[string]any
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return []map[string]any{}
+	}
+	for _, item := range items {
+		num, _ := item["number"].(string)
+		if info, ok := phonebook.Lookup(num); ok {
+			item["peer_info"] = info
+		}
+	}
+	return items
+}
+
 func parseCLCC(response modem.Response) []map[string]any {
 	result := make([]map[string]any, 0)
 	for _, line := range response.Lines {
@@ -435,7 +457,11 @@ func parseCLCC(response modem.Response) []map[string]any {
 			"mode": integer(3), "multiparty": integer(4), "raw": line,
 		}
 		if len(fields) > 5 {
-			call["number"] = strings.Trim(strings.TrimSpace(fields[5]), `"`)
+			num := strings.Trim(strings.TrimSpace(fields[5]), `"`)
+			call["number"] = num
+			if info, ok := phonebook.Lookup(num); ok {
+				call["peer_info"] = info
+			}
 		}
 		result = append(result, call)
 	}

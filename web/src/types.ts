@@ -335,6 +335,18 @@ export interface CardPolicy {
   updatedAt?: string;
 }
 
+export interface PhoneLookupInfo {
+  number?: string;
+  name?: string;
+  label?: string;
+  category?: string;
+  region?: string;
+  carrier?: string;
+  risk?: "virtual" | "telemarketing" | "international" | "service" | "";
+  source?: "yellowpages" | "sms_signature" | "rule" | "";
+  tag?: string;
+}
+
 export interface SMSContact {
   deviceId: string;
   deviceName?: string;
@@ -352,6 +364,8 @@ export interface SMSContact {
   lastSmsId?: number;
   unreadCount: number;
   messageCount?: number;
+  lastCategory?: string;
+  peerInfo?: PhoneLookupInfo;
 }
 
 export interface SMSMessage {
@@ -376,6 +390,112 @@ export interface SMSMessage {
   status: string;
   source?: string;
   deliveryState?: string;
+  category?: string;
+  categorySource?: string;
+  categorizedAt?: string;
+  verificationCode?: string;
+}
+
+export interface SMSCategoryItem {
+  name: string;
+  description: string;
+}
+
+export interface ClassifierWorkerStatus {
+  lastRun: string;
+  lastError: string;
+  lastErrorAt: string;
+  classified: number;
+  byModel: number;
+}
+
+export interface ClassifierSettings {
+  enabled: boolean;
+  provider: "openai" | "anthropic";
+  baseUrl: string;
+  model: string;
+  categories: SMSCategoryItem[];
+  hasApiKey: boolean;
+  apiKeyHint: string;
+  status: ClassifierWorkerStatus;
+  defaultCategories: SMSCategoryItem[];
+}
+
+export interface ClassifyLogItem {
+  id: number;
+  messageId: number;
+  at: string;
+  source: string;
+  category: string;
+  rule?: string;
+  provider?: string;
+  model?: string;
+  endpoint?: string;
+  system?: string;
+  prompt?: string;
+  reply?: string;
+  confidence: number;
+  latencyMs: number;
+  error?: string;
+  sender?: string;
+  body?: string;
+}
+
+export interface CallAssistantSettings {
+  enabled: boolean;
+  ringDelaySec: number;
+  greeting: string;
+  instructions: string;
+  model: string;
+  voice: string;
+  maxDurationSec: number;
+  url: string;
+  ownerName: string;
+  style: "warm" | "formal" | "brief";
+  discloseAi: boolean;
+  speechRate: number;
+  dailyLimit: number;
+  perCallerMax: number;
+  maxTurns: number;
+  record: "off" | "assistant" | "all";
+  keepDays: number;
+  deviceIds: string[];
+  models: string[];
+  hasOwnKey: boolean;
+  ownKeyHint: string;
+  hasSharedKey: boolean;
+  endpoint: string;
+  derivedEndpoint: string;
+  workspaceId: string;
+  problem: string;
+}
+
+export interface AssistantTranscriptLine {
+  role: "caller" | "assistant";
+  text: string;
+  final: boolean;
+  at: string;
+}
+
+export interface AssistantDeviceStatusItem {
+  deviceId: string;
+  recordId: number;
+  number: string;
+  answerAt?: string;
+  active: boolean;
+  phase: string;
+  error?: string;
+  lines: AssistantTranscriptLine[];
+}
+
+export interface AssistantCallSummary {
+  caller: string;
+  purpose: string;
+  urgency: "高" | "中" | "低" | string;
+  callback: string;
+  category: string;
+  brief: string;
+  error?: string;
 }
 
 export interface UpstreamProxy {

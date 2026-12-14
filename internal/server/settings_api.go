@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"vocat/internal/device"
+	"vocat/internal/phonebook"
 	"vocat/internal/store"
 )
 
@@ -119,6 +120,33 @@ func (s *Server) routeSettingsAPI(
 		return true
 	case "settings/sms":
 		s.handleSMSSettings(w, r)
+		return true
+	case "settings/classifier":
+		s.handleClassifierSettings(w, r)
+		return true
+	case "settings/classifier/test":
+		s.handleClassifierTest(w, r)
+		return true
+	case "settings/classifier/preview":
+		s.handleClassifierPreview(w, r)
+		return true
+	case "settings/classifier/reclassify":
+		s.handleClassifierReclassify(w, r)
+		return true
+	case "settings/classifier/logs":
+		s.handleClassifierLogs(w, r)
+		return true
+	case "settings/assistant":
+		s.handleAssistantSettings(w, r)
+		return true
+	case "settings/assistant/test":
+		s.handleAssistantTest(w, r)
+		return true
+	case "assistant/status":
+		s.handleAssistantStatus(w, r)
+		return true
+	case "phonebook/lookup":
+		s.handlePhonebookLookup(w, r)
 		return true
 	}
 	segments := splitAPIPath(cleanPath)
@@ -2231,6 +2259,44 @@ func (s *Server) handleTrafficAnalysis(w http.ResponseWriter, r *http.Request) {
 			"status":  "ok",
 			"range":   rangeName,
 			"buckets": buckets,
+		},
+	})
+}
+
+func (s *Server) handlePhonebookLookup(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	number := strings.TrimSpace(r.URL.Query().Get("number"))
+	text := strings.TrimSpace(r.URL.Query().Get("text"))
+	if number == "" && text == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "number or text query parameter is required")
+		return
+	}
+	var (
+		info phonebook.Info
+		ok   bool
+	)
+	if text != "" {
+		info, ok = phonebook.LookupSMS(number, text)
+	} else {
+		info, ok = phonebook.Lookup(number)
+	}
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": map[string]any{
+				"number":  number,
+				"matched": false,
+				"info":    nil,
+			},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{
+			"number":  number,
+			"matched": true,
+			"info":    info,
 		},
 	})
 }

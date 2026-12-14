@@ -28,6 +28,13 @@ type CallMediaSession interface {
 	Close() error
 }
 
+// CallMediaHandoff releases the underlying serial port without disabling modem
+// PCM audio (AT+QPCMV=0), allowing another consumer (such as browser WebSocket
+// audio) to seamlessly take over an active call.
+type CallMediaHandoff interface {
+	ClosePortOnly() error
+}
+
 type cellularCallMedia struct {
 	manager    *Manager
 	deviceID   string
@@ -187,6 +194,11 @@ func (m *cellularCallMedia) WritePCM(samples []int16) error {
 		}
 	}
 	return nil
+}
+
+// ClosePortOnly releases the NMEA serial port without sending AT+QPCMV=0.
+func (m *cellularCallMedia) ClosePortOnly() error {
+	return m.closePortOnly()
 }
 
 func (m *cellularCallMedia) closePortOnly() error {

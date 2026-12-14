@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"vocat/internal/phonebook"
 	"vocat/internal/sipgateway"
 	"vocat/internal/store"
 )
@@ -37,6 +38,7 @@ type IncomingCallNotification struct {
 	Called      string
 	Time        time.Time
 	Environment string
+	Ringing     bool
 }
 
 func (value IncomingCallNotification) Title() string {
@@ -48,14 +50,20 @@ func (value IncomingCallNotification) Text() string {
 	if value.Environment == "cellular" {
 		envText = "基站直连"
 	}
-	return strings.Join([]string{
+	lines := []string{
 		"📞 收到来电",
 		"设备  " + value.DeviceLabel,
 		"来电号码  " + value.Caller,
-		"被呼号码  " + value.Called,
-		"时间  " + value.Time.Local().Format("2006-01-02 15:04:05"),
-		"网络  " + envText,
-	}, "\n")
+	}
+	if info, ok := phonebook.Lookup(value.Caller); ok && info.Tag != "" {
+		lines = append(lines, "号码识别  "+info.Tag)
+	}
+	lines = append(lines,
+		"被呼号码  "+value.Called,
+		"时间  "+value.Time.Local().Format("2006-01-02 15:04:05"),
+		"网络  "+envText,
+	)
+	return strings.Join(lines, "\n")
 }
 
 func (value IncomingCallNotification) DetailText() string {
@@ -132,6 +140,7 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 		}
 	}
 
+	var insertedRecordID int64
 	if s.store != nil {
 		localNum := notification.Called
 		if localNum == "--" {
@@ -155,8 +164,24 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 			Status:      "missed",
 			StartedAt:   notification.Time.Unix(),
 		}); err == nil {
+			insertedRecordID = rec.ID
 			s.setActiveCallRecord(notification.DeviceID, rec.ID, notification.Time)
 		}
+	}
+
+	if notification.Ringing && s.callAssistant != nil {
+		env := notification.Environment
+		if env == "" {
+			env = "cellular"
+		}
+		s.callAssistant.OnIncomingCall(
+			notification.DeviceID,
+			notification.DeviceLabel,
+			notification.CallID,
+			notification.Caller,
+			env,
+			insertedRecordID,
+		)
 	}
 
 	if s.sipGateway != nil {
@@ -410,6 +435,7 @@ func (s *Server) pollCellularCalls(ctx context.Context) {
 				if entry.Snapshot != nil {
 					called = entry.Snapshot.Phone.Number
 				}
+				state, _ := call["state"].(int)
 				s.NotifyIncomingCall(ctx, IncomingCallNotification{
 					DeviceID:    config.ID,
 					DeviceName:  strings.TrimSpace(config.Name),
@@ -418,6 +444,7 @@ func (s *Server) pollCellularCalls(ctx context.Context) {
 					Called:      firstNonEmpty(called, "--"),
 					Time:        time.Now().UTC(),
 					Environment: "cellular",
+					Ringing:     state == 4 || state == 5,
 				})
 			}
 		}

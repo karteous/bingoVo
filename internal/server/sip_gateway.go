@@ -316,6 +316,9 @@ func (b *serverSIPBackend) ListDevices(ctx context.Context) []sipgateway.DeviceB
 }
 
 func (b *serverSIPBackend) AnswerIncoming(ctx context.Context, call sipgateway.IncomingCall) (string, sipgateway.CallMedia, error) {
+	if b.s != nil && b.s.callAssistant != nil {
+		b.s.callAssistant.CancelPending(call.DeviceID)
+	}
 	transport := call.Transport
 	if transport == "" {
 		transport = b.s.callTransport(call.DeviceID)

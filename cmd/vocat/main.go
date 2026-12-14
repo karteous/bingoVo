@@ -664,6 +664,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 			Called:      call.Called,
 			Time:        call.Timestamp,
 			Environment: "vowifi",
+			Ringing:     true,
 		})
 		return nil
 	}
@@ -677,6 +678,8 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	go handler.StartCellularCallMonitor(pollContext)
 	handler.StartSIPGateway(pollContext)
 	handler.StartAutomaticTasks(pollContext)
+	handler.StartSMSClassifier(pollContext)
+	handler.StartCallAssistantMaintenance(pollContext)
 
 	serverConfig := func(handler http.Handler) *http.Server {
 		return &http.Server{

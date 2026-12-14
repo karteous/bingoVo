@@ -1,4 +1,4 @@
-import type { SMSContact, SMSMessage } from "../../types";
+import type { PhoneLookupInfo, SMSContact, SMSMessage } from "../../types";
 import { tl, useI18n } from "../../lib/i18n";
 
 // Aggregated conversation row built from an SMSContact (mirrors the VoHive `Os` mapper).
@@ -16,6 +16,8 @@ export interface SmsThread {
   localPhone: string;
   peerLower: string;
   lastMessageLower: string;
+  lastCategory?: string;
+  peerInfo?: PhoneLookupInfo;
   // Authoritative read state from the database (unreadCount from /sms/contacts).
   unread: boolean;
 }
@@ -98,6 +100,8 @@ export function deriveThread(c: SMSContact): SmsThread {
     localPhone: c.localPhone || "",
     peerLower: String(c.peer || "").toLowerCase(),
     lastMessageLower: lastMessage.toLowerCase(),
+    lastCategory: c.lastCategory || "",
+    peerInfo: c.peerInfo,
     unread: Number(c.unreadCount) > 0,
   };
 }

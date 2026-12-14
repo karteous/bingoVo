@@ -22,7 +22,15 @@ type CallRecord struct {
 	RecordingFile   string `json:"recording_file"`
 	RecordingBytes  int64  `json:"recording_bytes"`
 	HasRecording    bool   `json:"has_recording"`
+	HandledBy       string `json:"handled_by"`
+	TranscriptJSON  string `json:"transcript_json,omitempty"`
+	SummaryJSON     string `json:"summary_json,omitempty"`
 }
+
+const (
+	CallHandledByHuman     = "human"
+	CallHandledByAssistant = "assistant"
+)
 
 func (s *Store) InsertCallRecord(ctx context.Context, rec CallRecord) (CallRecord, error) {
 	now := time.Now().Unix()
@@ -33,11 +41,13 @@ func (s *Store) InsertCallRecord(ctx context.Context, rec CallRecord) (CallRecor
 		INSERT INTO call_records (
 			device_id, device_name, local_number, peer_number,
 			direction, transport, status, started_at, ended_at,
-			duration_seconds, recording_file, recording_bytes, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			duration_seconds, recording_file, recording_bytes,
+			handled_by, transcript_json, summary_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.DeviceID, rec.DeviceName, rec.LocalNumber, rec.PeerNumber,
 		rec.Direction, rec.Transport, rec.Status, rec.StartedAt, rec.EndedAt,
-		rec.DurationSeconds, rec.RecordingFile, rec.RecordingBytes, now,
+		rec.DurationSeconds, rec.RecordingFile, rec.RecordingBytes,
+		rec.HandledBy, rec.TranscriptJSON, rec.SummaryJSON, now,
 	)
 	if err != nil {
 		return CallRecord{}, err
@@ -106,7 +116,8 @@ func (s *Store) ListCallRecords(ctx context.Context, deviceID string, limit int)
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, device_id, device_name, local_number, peer_number,
 			       direction, transport, status, started_at, ended_at,
-			       duration_seconds, recording_file, recording_bytes
+			       duration_seconds, recording_file, recording_bytes,
+			       handled_by, transcript_json, summary_json
 			FROM call_records
 			WHERE device_id = ?
 			ORDER BY started_at DESC, id DESC
@@ -115,7 +126,8 @@ func (s *Store) ListCallRecords(ctx context.Context, deviceID string, limit int)
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, device_id, device_name, local_number, peer_number,
 			       direction, transport, status, started_at, ended_at,
-			       duration_seconds, recording_file, recording_bytes
+			       duration_seconds, recording_file, recording_bytes,
+			       handled_by, transcript_json, summary_json
 			FROM call_records
 			ORDER BY started_at DESC, id DESC
 			LIMIT ?`, limit)
@@ -132,6 +144,7 @@ func (s *Store) ListCallRecords(ctx context.Context, deviceID string, limit int)
 			&rec.ID, &rec.DeviceID, &rec.DeviceName, &rec.LocalNumber, &rec.PeerNumber,
 			&rec.Direction, &rec.Transport, &rec.Status, &rec.StartedAt, &rec.EndedAt,
 			&rec.DurationSeconds, &rec.RecordingFile, &rec.RecordingBytes,
+			&rec.HandledBy, &rec.TranscriptJSON, &rec.SummaryJSON,
 		); err != nil {
 			return nil, err
 		}
@@ -146,13 +159,15 @@ func (s *Store) GetCallRecord(ctx context.Context, id int64) (CallRecord, error)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, device_id, device_name, local_number, peer_number,
 		       direction, transport, status, started_at, ended_at,
-		       duration_seconds, recording_file, recording_bytes
+		       duration_seconds, recording_file, recording_bytes,
+		       handled_by, transcript_json, summary_json
 		FROM call_records
 		WHERE id = ?`, id,
 	).Scan(
 		&rec.ID, &rec.DeviceID, &rec.DeviceName, &rec.LocalNumber, &rec.PeerNumber,
 		&rec.Direction, &rec.Transport, &rec.Status, &rec.StartedAt, &rec.EndedAt,
 		&rec.DurationSeconds, &rec.RecordingFile, &rec.RecordingBytes,
+		&rec.HandledBy, &rec.TranscriptJSON, &rec.SummaryJSON,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CallRecord{}, ErrNotFound
@@ -177,4 +192,62 @@ func (s *Store) DeleteCallRecord(ctx context.Context, id int64) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *Store) SetCallRecordHandler(ctx context.Context, id int64, handledBy string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE call_records SET handled_by = ? WHERE id = ?`, handledBy, id)
+	return err
+}
+
+func (s *Store) SaveCallRecordNote(ctx context.Context, id int64, transcriptJSON, summaryJSON string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE call_records
+		SET transcript_json = ?, summary_json = ?
+		WHERE id = ?`,
+		transcriptJSON, summaryJSON, id,
+	)
+	return err
+}
+
+func (s *Store) CountAssistantCallsSince(ctx context.Context, peerNumber string, sinceUnix int64) (total int, fromNumber int, err error) {
+	err = s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*),
+		       COALESCE(SUM(CASE WHEN peer_number = ? THEN 1 ELSE 0 END), 0)
+		FROM call_records
+		WHERE handled_by = ? AND started_at >= ?`,
+		peerNumber, CallHandledByAssistant, sinceUnix,
+	).Scan(&total, &fromNumber)
+	return total, fromNumber, err
+}
+
+func (s *Store) PruneOldCallRecordings(ctx context.Context, olderThanUnix int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, recording_file
+		FROM call_records
+		WHERE recording_file <> '' AND started_at < ?`, olderThanUnix)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	var files []string
+	for rows.Next() {
+		var id int64
+		var file string
+		if err := rows.Scan(&id, &file); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+		files = append(files, file)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		_, _ = s.db.ExecContext(ctx, `UPDATE call_records SET recording_file = '', recording_bytes = 0 WHERE id = ?`, id)
+	}
+	return files, nil
 }

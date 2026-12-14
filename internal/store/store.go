@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 32
+const schemaVersion = 33
 
 var ErrNotFound = errors.New("store: not found")
 
@@ -158,7 +158,8 @@ func migrate(ctx context.Context, db *sql.DB) error {
 					(nextVersion == 24 && strings.Contains(statement, "ADD COLUMN mbn_profile")) ||
 					(nextVersion == 26 && strings.Contains(statement, "ADD COLUMN revert_profile")) ||
 					(nextVersion == 29 && strings.Contains(statement, "ADD COLUMN")) ||
-					(nextVersion == 30 && strings.Contains(statement, "ADD COLUMN"))
+					(nextVersion == 30 && strings.Contains(statement, "ADD COLUMN")) ||
+					(nextVersion == 33 && strings.Contains(statement, "ADD COLUMN"))
 				if duplicateAdditiveColumn && strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
 					continue
 				}

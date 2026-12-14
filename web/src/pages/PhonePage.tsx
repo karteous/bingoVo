@@ -5,25 +5,35 @@ import {
   ArrowSyncRegular,
   ArrowUpRightRegular,
   BackspaceRegular,
+  BotRegular,
   CallDismissRegular,
   CallRegular,
   DeleteRegular,
+  HeadphonesRegular,
   MicOffRegular,
   MicRegular,
   RecordRegular,
   Speaker2Regular,
 } from "@fluentui/react-icons";
-import { api } from "../api";
+import { api, apiMessage } from "../api";
 import { useI18n } from "../lib/i18n";
 import { PcmCallAudioBridge } from "../lib/pcmAudio";
-import { Select, message } from "../components/ui";
-import type { DeviceListItem, DevicesResponse } from "../types";
+import { Modal, Select, message } from "../components/ui";
+import type {
+  AssistantCallSummary,
+  AssistantDeviceStatusItem,
+  AssistantTranscriptLine,
+  DeviceListItem,
+  DevicesResponse,
+  PhoneLookupInfo,
+} from "../types";
 
 interface NormalizedCall {
   id: string;
   number: string;
   direction: "inbound" | "outbound";
   state: "active" | "dialing" | "alerting" | "ringing" | "held";
+  peerInfo?: PhoneLookupInfo;
 }
 
 interface CallRecordItem {
@@ -41,6 +51,29 @@ interface CallRecordItem {
   recordingFile: string;
   recordingBytes: number;
   hasRecording: boolean;
+  handledBy?: string;
+  transcriptJson?: string;
+  summaryJson?: string;
+  peerInfo?: PhoneLookupInfo;
+}
+
+function parseSummaryJson(raw?: string): AssistantCallSummary | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as AssistantCallSummary;
+  } catch {
+    return null;
+  }
+}
+
+function parseTranscriptJson(raw?: string): AssistantTranscriptLine[] {
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
 }
 
 const KEYPAD_ROWS: Array<Array<{ digit: string; sub: string }>> = [
@@ -138,7 +171,11 @@ function normalizeCalls(rawCalls: Array<Record<string, unknown>> | undefined): N
       rawDir === 1 || rawDir === "inbound" || rawDir === "incoming" ? "inbound" : "outbound";
     const number = String(item.number || item.peer || "--");
     const id = String(item.id || item.index || "active");
-    out.push({ id, number, direction, state });
+    const peerInfo =
+      item.peerInfo && typeof item.peerInfo === "object"
+        ? (item.peerInfo as PhoneLookupInfo)
+        : undefined;
+    out.push({ id, number, direction, state, peerInfo });
   }
   return out;
 }
@@ -193,13 +230,20 @@ export default function PhonePage() {
   const [elapsedSec, setElapsedSec] = useState(0);
   const [records, setRecords] = useState<CallRecordItem[]>([]);
   const [recordsLoading, setRecordsLoading] = useState(false);
-  const [filter, setFilter] = useState<"all" | "outbound" | "inbound" | "recording">("all");
+  const [filter, setFilter] = useState<"all" | "outbound" | "inbound" | "recording" | "assistant">("all");
   const [mobileTab, setMobileTab] = useState<"dialer" | "history">("dialer");
   const [inCallKeypadOpen, setInCallKeypadOpen] = useState(false);
   const [dtmfHistory, setDtmfHistory] = useState("");
+  const [assistantStatuses, setAssistantStatuses] = useState<AssistantDeviceStatusItem[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [listening, setListening] = useState(false);
+  const [detailRecord, setDetailRecord] = useState<CallRecordItem | null>(null);
 
   const bridgeRef = useRef<PcmCallAudioBridge | null>(null);
   const activeRecordIdRef = useRef<number>(0);
+  const listenWsRef = useRef<WebSocket | null>(null);
+  const listenAudioCtxRef = useRef<AudioContext | null>(null);
+  const listenNextTimeRef = useRef<number>(0);
 
   const selectedDevice = useMemo(
     () => devices.find((d) => d.id === selectedDeviceId) || devices[0] || null,
@@ -207,6 +251,15 @@ export default function PhonePage() {
   );
   const selectedLine = selectedDevice ? deviceLineInfo(selectedDevice) : null;
   const activeCall = calls[0] ?? null;
+  const selectedAssistant = useMemo(
+    () => (selectedDevice ? assistantStatuses.find((a) => a.deviceId === selectedDevice.id) ?? null : null),
+    [assistantStatuses, selectedDevice],
+  );
+  const countdownSec = useMemo(() => {
+    if (!selectedAssistant?.answerAt || selectedAssistant.active) return null;
+    const ms = new Date(selectedAssistant.answerAt).getTime() - nowMs;
+    return ms > 0 ? Math.ceil(ms / 1000) : 0;
+  }, [selectedAssistant?.answerAt, selectedAssistant?.active, nowMs]);
 
   const lineOptions = useMemo(
     () =>
@@ -267,6 +320,88 @@ export default function PhonePage() {
     }
   }, []);
 
+  const stopListen = useCallback(() => {
+    if (listenWsRef.current) {
+      listenWsRef.current.close();
+      listenWsRef.current = null;
+    }
+    if (listenAudioCtxRef.current) {
+      void listenAudioCtxRef.current.close().catch(() => {});
+      listenAudioCtxRef.current = null;
+    }
+    listenNextTimeRef.current = 0;
+    setListening(false);
+  }, []);
+
+  const startListen = useCallback(
+    async (deviceId: string) => {
+      if (listenWsRef.current) {
+        stopListen();
+        return;
+      }
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx({ sampleRate: 8000 });
+      if (ctx.state === "suspended") await ctx.resume();
+      listenAudioCtxRef.current = ctx;
+      listenNextTimeRef.current = ctx.currentTime + 0.05;
+
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${proto}//${window.location.host}/api/devices/${encodeURIComponent(deviceId)}/calls/assistant/listen`);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => setListening(true);
+      ws.onmessage = (ev) => {
+        if (!(ev.data instanceof ArrayBuffer) || !listenAudioCtxRef.current) return;
+        const view = new DataView(ev.data);
+        const count = Math.floor(ev.data.byteLength / 2);
+        if (count === 0) return;
+        const audioCtx = listenAudioCtxRef.current;
+        const buf = audioCtx.createBuffer(1, count, 8000);
+        const chan = buf.getChannelData(0);
+        for (let i = 0; i < count; i++) {
+          chan[i] = view.getInt16(i * 2, true) / 32768;
+        }
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(audioCtx.destination);
+        const startAt = Math.max(audioCtx.currentTime, listenNextTimeRef.current);
+        src.start(startAt);
+        listenNextTimeRef.current = startAt + count / 8000;
+      };
+      ws.onerror = () => stopListen();
+      ws.onclose = () => stopListen();
+      listenWsRef.current = ws;
+    },
+    [stopListen],
+  );
+
+  useEffect(() => {
+    const fetchAssistant = () => {
+      void api<{ items?: AssistantDeviceStatusItem[] }>("/assistant/status")
+        .then((res) => setAssistantStatuses(Array.isArray(res.items) ? res.items : []))
+        .catch(() => {});
+    };
+    fetchAssistant();
+    const hasActiveOrPending = assistantStatuses.some((a) => a.active || a.answerAt);
+    const timer = window.setInterval(fetchAssistant, hasActiveOrPending ? 800 : 2500);
+    return () => window.clearInterval(timer);
+  }, [assistantStatuses.length]);
+
+  useEffect(() => {
+    if (!selectedAssistant?.answerAt) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [selectedAssistant?.answerAt]);
+
+  useEffect(() => {
+    if (!selectedAssistant?.active && listening) {
+      stopListen();
+    }
+  }, [selectedAssistant?.active, listening, stopListen]);
+
+  useEffect(() => () => stopListen(), [stopListen]);
+
   useEffect(() => {
     void loadDevices();
     void loadRecords();
@@ -305,6 +440,33 @@ export default function PhonePage() {
       }
     },
     [loadRecords, muted, stopAudio, t],
+  );
+
+  const handleAssistantAction = useCallback(
+    async (action: "answer" | "skip" | "takeover") => {
+      if (!selectedDevice) return;
+      setBusy(true);
+      try {
+        await api(`/devices/${encodeURIComponent(selectedDevice.id)}/calls/assistant/${action}`, {
+          method: "POST",
+          body: {},
+        });
+        if (action === "takeover") {
+          stopListen();
+          if (activeCall) {
+            await startAudio(selectedDevice.id, activeCall.id, activeRecordIdRef.current);
+          }
+          message.success(t("已接管通话"));
+        } else if (action === "answer") {
+          message.info(t("AI 正在接听"));
+        }
+      } catch (e) {
+        message.error(apiMessage(e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [activeCall, selectedDevice, startAudio, stopListen, t],
   );
 
   const fetchCalls = useCallback(async () => {
@@ -464,6 +626,7 @@ export default function PhonePage() {
       if (filter === "outbound") return r.direction === "outbound";
       if (filter === "inbound") return r.direction === "inbound";
       if (filter === "recording") return r.hasRecording;
+      if (filter === "assistant") return r.handledBy === "assistant";
       return true;
     });
   }, [records, filter]);
@@ -528,7 +691,85 @@ export default function PhonePage() {
             </div>
           ) : null}
 
-          {activeCall ? (
+          {selectedAssistant?.active ? (
+            <div className="flex h-full min-h-0 flex-col justify-between gap-4 py-2 lg:min-h-[470px]">
+              <div className="space-y-2 text-center">
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/12 px-3 py-1 text-xs font-semibold text-indigo-600 dark:text-indigo-300">
+                  <BotRegular className="text-sm" />
+                  <span>
+                    {selectedAssistant.phase === "ending"
+                      ? t("AI 正在道别")
+                      : selectedAssistant.phase === "talking"
+                        ? t("AI 正在通话")
+                        : t("AI 正在连接")}
+                  </span>
+                </div>
+                <div className="text-2xl font-medium tracking-tight text-gray-900 tabular-nums dark:text-white">
+                  {selectedAssistant.number || activeCall?.number || t("未知号码")}
+                </div>
+                {selectedAssistant.error ? (
+                  <div className="rounded-lg bg-amber-500/10 px-3 py-1.5 text-xs text-amber-600 dark:text-amber-300">
+                    {selectedAssistant.error}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="min-h-0 flex-1 space-y-2 overflow-y-auto rounded-2xl bg-gray-50/80 p-3 dark:bg-white/[0.04]">
+                {selectedAssistant.lines.length === 0 ? (
+                  <div className="flex h-full items-center justify-center text-xs text-gray-400">
+                    {t("等待对方或 AI 开口…")}
+                  </div>
+                ) : (
+                  selectedAssistant.lines.map((line, i) => (
+                    <div key={i} className={`flex ${line.role === "assistant" ? "justify-end" : "justify-start"}`}>
+                      <div
+                        className={`max-w-[85%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${
+                          line.role === "assistant"
+                            ? "bg-indigo-600 text-white"
+                            : "bg-white text-gray-800 shadow-xs dark:bg-white/10 dark:text-gray-100"
+                        }`}
+                      >
+                        {line.text}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="flex items-center justify-center gap-4">
+                <button
+                  type="button"
+                  onClick={() => selectedDevice && void startListen(selectedDevice.id)}
+                  className={`flex flex-col items-center gap-1 rounded-2xl px-4 py-2 text-xs font-medium transition ${
+                    listening
+                      ? "bg-indigo-600 text-white"
+                      : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-white/10 dark:text-gray-200"
+                  }`}
+                >
+                  <HeadphonesRegular className="text-xl" />
+                  <span>{listening ? t("停止旁听") : t("旁听")}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleAssistantAction("takeover")}
+                  className="flex flex-col items-center gap-1 rounded-2xl bg-[#34C759] px-5 py-2 text-xs font-medium text-white shadow-sm transition hover:brightness-105 disabled:opacity-60"
+                >
+                  <CallRegular className="text-xl" />
+                  <span>{t("我来接")}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleHangup()}
+                  className="flex flex-col items-center gap-1 rounded-2xl bg-[#FF3B30] px-5 py-2 text-xs font-medium text-white shadow-sm transition hover:brightness-105 disabled:opacity-60"
+                >
+                  <CallDismissRegular className="text-xl" />
+                  <span>{t("挂断")}</span>
+                </button>
+              </div>
+            </div>
+          ) : activeCall ? (
             /* iOS In-Call / Incoming View */
             inCallKeypadOpen ? (
               <div className="flex flex-col items-center lg:mt-4">
@@ -599,6 +840,21 @@ export default function PhonePage() {
                   <div className="text-4xl font-medium tracking-tight text-gray-900 tabular-nums dark:text-white">
                     {activeCall.number}
                   </div>
+                  {activeCall.peerInfo?.tag ? (
+                    <div>
+                      <span
+                        className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                          activeCall.peerInfo.risk === "telemarketing" ||
+                          activeCall.peerInfo.risk === "virtual" ||
+                          activeCall.peerInfo.risk === "international"
+                            ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                            : "bg-sky-500/12 text-sky-700 dark:text-sky-300"
+                        }`}
+                      >
+                        {activeCall.peerInfo.tag}
+                      </span>
+                    </div>
+                  ) : null}
                   <div className="text-base font-normal text-gray-500 tabular-nums dark:text-gray-400">
                     {activeCall.state === "ringing"
                       ? t("来电")
@@ -608,6 +864,35 @@ export default function PhonePage() {
                           ? t("对方响铃中...")
                           : formatDuration(elapsedSec)}
                   </div>
+                  {activeCall.state === "ringing" ? (
+                    <div className="flex flex-col items-center gap-2 pt-1">
+                      {countdownSec !== null ? (
+                        <div className="inline-flex items-center gap-2 rounded-full bg-indigo-500/12 px-3 py-1 text-xs font-medium text-indigo-600 dark:text-indigo-300">
+                          <BotRegular />
+                          <span>{countdownSec > 0 ? `AI 将在 ${countdownSec} 秒后接听` : "AI 正在准备接听…"}</span>
+                        </div>
+                      ) : null}
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleAssistantAction("answer")}
+                          className="rounded-full bg-indigo-500/12 px-3 py-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+                        >
+                          {countdownSec !== null ? t("现在交给 AI") : t("交给 AI")}
+                        </button>
+                        {countdownSec !== null ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleAssistantAction("skip")}
+                            className="rounded-full bg-gray-200/70 px-3 py-1 text-xs font-medium text-gray-600 transition hover:bg-gray-300/70 dark:bg-white/10 dark:text-gray-300"
+                          >
+                            {t("不用 AI")}
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
                   {audioConnected ? (
                     <div className="pt-1">
                       <span className="inline-flex items-center gap-2 rounded-full bg-[#FF3B30]/12 px-3 py-1 text-xs font-medium text-[#FF3B30] dark:text-[#FF453A]">
@@ -803,6 +1088,7 @@ export default function PhonePage() {
               {(
                 [
                   { id: "all", label: t("全部") },
+                  { id: "assistant", label: t("AI 接听") },
                   { id: "outbound", label: t("呼出") },
                   { id: "inbound", label: t("呼入") },
                   { id: "recording", label: t("录音") },
@@ -865,6 +1151,26 @@ export default function PhonePage() {
                             >
                               {rec.peerNumber || t("未知号码")}
                             </span>
+                            {rec.peerInfo?.tag ? (
+                              <span
+                                className={`inline-flex max-w-[180px] shrink-0 truncate rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                  rec.peerInfo.risk === "telemarketing" ||
+                                  rec.peerInfo.risk === "virtual" ||
+                                  rec.peerInfo.risk === "international"
+                                    ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                                    : "bg-sky-500/12 text-sky-700 dark:text-sky-300"
+                                }`}
+                                title={rec.peerInfo.tag}
+                              >
+                                {rec.peerInfo.tag}
+                              </span>
+                            ) : null}
+                            {rec.handledBy === "assistant" ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/12 px-2 py-0.5 text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">
+                                <BotRegular className="text-[11px]" />
+                                <span>{t("AI 接听")}</span>
+                              </span>
+                            ) : null}
                             {rec.hasRecording ? (
                               <RecordRegular className="flex-shrink-0 text-xs text-rose-500" title={t("含录音")} />
                             ) : null}
@@ -911,6 +1217,29 @@ export default function PhonePage() {
                       </div>
                     </div>
 
+                    {(() => {
+                      const sum = parseSummaryJson(rec.summaryJson);
+                      if (!sum) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setDetailRecord(rec)}
+                          className="mt-2 ml-10 block w-[calc(100%-2.5rem)] rounded-xl border border-indigo-200/70 bg-indigo-50/60 px-3 py-2 text-left text-xs transition hover:bg-indigo-50 dark:border-indigo-500/20 dark:bg-indigo-500/10"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300">
+                            {sum.category ? <span>[{sum.category}]</span> : null}
+                            {sum.urgency ? <span>紧急度：{sum.urgency}</span> : null}
+                            {sum.caller && sum.caller !== "未说明" ? <span>· {sum.caller}</span> : null}
+                          </div>
+                          {sum.brief || sum.purpose ? (
+                            <div className="mt-0.5 text-gray-700 dark:text-gray-200">{sum.brief || sum.purpose}</div>
+                          ) : null}
+                          {sum.callback && sum.callback !== "不需要" ? (
+                            <div className="mt-0.5 text-[11px] text-amber-600 dark:text-amber-300">回电：{sum.callback}</div>
+                          ) : null}
+                        </button>
+                      );
+                    })()}
                     {rec.hasRecording ? (
                       <div className="mt-2 ml-10 flex flex-wrap items-center gap-2">
                         <audio
@@ -935,6 +1264,50 @@ export default function PhonePage() {
           </div>
         </div>
       </div>
+      {detailRecord ? (
+        <Modal
+          open
+          title={`AI 代接详情 · ${detailRecord.peerNumber || t("未知号码")}`}
+          onClose={() => setDetailRecord(null)}
+        >
+          {(() => {
+            const sum = parseSummaryJson(detailRecord.summaryJson);
+            const lines = parseTranscriptJson(detailRecord.transcriptJson);
+            return (
+              <div className="space-y-4 text-xs">
+                {sum ? (
+                  <div className="space-y-1.5 rounded-xl bg-indigo-50/70 p-3 dark:bg-indigo-500/10">
+                    <div><span className="font-semibold">来电身份：</span>{sum.caller}</div>
+                    <div><span className="font-semibold">来电目的：</span>{sum.purpose}</div>
+                    <div><span className="font-semibold">紧急程度：</span>{sum.urgency}</div>
+                    <div><span className="font-semibold">回电建议：</span>{sum.callback}</div>
+                    {sum.error ? <div className="text-rose-500">异常：{sum.error}</div> : null}
+                  </div>
+                ) : null}
+                <div className="max-h-72 space-y-2 overflow-y-auto">
+                  {lines.length === 0 ? (
+                    <div className="py-4 text-center text-gray-400">{t("暂无对话记录")}</div>
+                  ) : (
+                    lines.map((l, idx) => (
+                      <div key={idx} className={`flex ${l.role === "assistant" ? "justify-end" : "justify-start"}`}>
+                        <div
+                          className={`max-w-[85%] rounded-2xl px-3 py-2 ${
+                            l.role === "assistant"
+                              ? "bg-indigo-600 text-white"
+                              : "bg-gray-100 text-gray-800 dark:bg-white/10 dark:text-gray-100"
+                          }`}
+                        >
+                          {l.text}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+        </Modal>
+      ) : null}
     </div>
   );
 }

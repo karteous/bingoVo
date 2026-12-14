@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"vocat/internal/auth"
+	"vocat/internal/classify"
 	"vocat/internal/device"
 	"vocat/internal/exportproxy"
 	"vocat/internal/extensions"
@@ -121,6 +122,9 @@ type Server struct {
 	cellularDataLifecycleOnce sync.Once
 	cellularData              *cellularDataRuntime
 	sipGateway                *sipgateway.Gateway
+	classifyClient            *classify.Client
+	classifyWorker            *classify.Worker
+	callAssistant             *callAssistantManager
 	callRecordMu              sync.Mutex
 	activeCallRecords         map[string]activeCallRecordInfo
 }
@@ -236,6 +240,8 @@ func New(options Options) (*Server, error) {
 	}
 	server.cellularDataRuntime()
 	server.initSIPGateway()
+	server.initClassifier()
+	server.initCallAssistant()
 	server.loadAccessConfig(context.Background())
 	server.loadUILanguage(context.Background())
 	server.loadLoggingConfig(context.Background())

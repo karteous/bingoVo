@@ -78,7 +78,7 @@ func TestMeowCallersSendDetailText(t *testing.T) {
 		},
 		{
 			name: "call", title: "收到来电",
-			msg: "设备  EC20\n来电号码  +447386\n被呼号码  +441234\n时间  2026-08-20 10:30:00\n网络  VoWiFi",
+			msg: "设备  EC20\n来电号码  +447386\n号码识别  英国 · 国际/境外号码\n被呼号码  +441234\n时间  2026-08-20 10:30:00\n网络  VoWiFi",
 			send: func(ctx context.Context, config map[string]any) error {
 				return sendCallNotification(ctx, "meow", config, call)
 			},
