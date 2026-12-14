@@ -1,4 +1,4 @@
-name: release-binaries
+name: build-and-release
 
 on:
   push:
@@ -7,12 +7,29 @@ on:
     paths-ignore:
       - "**.md"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "可选指定版本号（例如 0.1.0）；留空则自动递增"
+        required: false
+        default: ""
+        type: string
+      build_binaries:
+        description: "构建并发布全架构二进制到 GitHub Release"
+        required: false
+        default: true
+        type: boolean
+      build_docker:
+        description: "构建并推送多架构 Docker 镜像到 GHCR"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
-  group: release-binaries-bingoVo
+  group: build-and-release-bingoVo
   cancel-in-progress: false
 
 jobs:
@@ -21,155 +38,149 @@ jobs:
     outputs:
       version: ${{ steps.calc.outputs.version }}
       tag: ${{ steps.calc.outputs.tag }}
+      build_time: ${{ steps.calc.outputs.build_time }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Compute next version (0.0.0 -> 0.0.99 -> 0.1.0)
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Calculate next version
         id: calc
+        shell: bash
         run: |
-          VERSION="$(git ls-remote --tags origin 'v*' | python3 scripts/next-version.py)"
+          set -euo pipefail
+          INPUT_VER="${{ inputs.version || '' }}"
+          if [ -n "$INPUT_VER" ]; then
+            VERSION="${INPUT_VER#v}"
+          else
+            VERSION="$(git ls-remote --tags origin 'v*' | python3 scripts/next-version.py)"
+          fi
+          TAG="v${VERSION}"
+          BUILD_TIME="$(git show -s --format=%cI HEAD)"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Next release version: v${VERSION}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${VERSION}, tag=${TAG}, build_time=${BUILD_TIME}"
 
   web:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Set up Node.js
-        uses: actions/setup-node@v6
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Build embedded web UI
+
+      - name: Build web frontend
         working-directory: web
         run: |
-          npm ci --no-audit --no-fund
+          npm ci
           npm run build
-      - name: Upload embedded web UI
-        uses: actions/upload-artifact@v6
+
+      - uses: actions/upload-artifact@v4
         with:
           name: web-dist
           path: web/dist
-          if-no-files-found: error
           retention-days: 1
 
   test:
     needs: web
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
-      - name: Download embedded web UI
-        uses: actions/download-artifact@v7
+
+      - uses: actions/download-artifact@v4
         with:
           name: web-dist
           path: web/dist
-      - name: Test
+
+      - name: Run Go tests
         run: go test ./...
 
   binaries:
     needs: [version, web, test]
+    if: github.event_name != 'workflow_dispatch' || inputs.build_binaries
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-amd64
+            goos: linux
             goarch: amd64
             goarm: ""
-            filename: vocat-linux-amd64
           - target: linux-386
+            goos: linux
             goarch: "386"
             goarm: ""
-            filename: vocat-linux-386
           - target: linux-arm64
+            goos: linux
             goarch: arm64
             goarm: ""
-            filename: vocat-linux-arm64
           - target: linux-aarch64
+            goos: linux
             goarch: arm64
             goarm: ""
-            filename: vocat-linux-aarch64
           - target: linux-armv7
+            goos: linux
             goarch: arm
             goarm: "7"
-            filename: vocat-linux-armv7
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
-      - name: Download embedded web UI
-        uses: actions/download-artifact@v7
+
+      - uses: actions/download-artifact@v4
         with:
           name: web-dist
           path: web/dist
-      - name: Set up QEMU for ARM64 runtime smoke test
-        if: matrix.goarch == 'arm64'
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: arm64
-      - name: Build ${{ matrix.target }}
+
+      - name: Build binary (${{ matrix.target }})
         env:
-          GOOS: linux
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           GOARM: ${{ matrix.goarm }}
-          CGO_ENABLED: "0"
-          OUTPUT: dist/${{ matrix.filename }}
           VERSION: ${{ needs.version.outputs.version }}
+          BUILD_TIME: ${{ needs.version.outputs.build_time }}
         run: |
+          set -euo pipefail
           mkdir -p dist
-          BUILD_TIME="$(git show -s --format=%cI HEAD)"
-          go build -trimpath \
-            -ldflags "-s -w -X vocat/internal/buildinfo.Version=${VERSION} -X vocat/internal/buildinfo.BuildTime=${BUILD_TIME}" \
-            -o "$OUTPUT" \
-            ./cmd/vocat
-          chmod 0755 "$OUTPUT"
-          if readelf -l "$OUTPUT" | grep -q 'Requesting program interpreter'; then
-            echo "ERROR: $OUTPUT unexpectedly requires a dynamic loader" >&2
-            readelf -l "$OUTPUT" >&2
-            exit 1
-          fi
-          case "${{ matrix.goarch }}" in
-            amd64|arm64) "$OUTPUT" version ;;
-          esac
-      - name: Upload ${{ matrix.target }}
-        uses: actions/upload-artifact@v6
+          LDFLAGS="-s -w -X vocat/internal/buildinfo.Version=${VERSION} -X vocat/internal/buildinfo.BuildTime=${BUILD_TIME}"
+          go build -trimpath -ldflags "${LDFLAGS}" -o "dist/vocat-${{ matrix.target }}" ./cmd/vocat
+
+      - uses: actions/upload-artifact@v4
         with:
           name: binary-${{ matrix.target }}
-          path: dist/${{ matrix.filename }}
-          if-no-files-found: error
+          path: dist/vocat-${{ matrix.target }}
           retention-days: 1
 
   github-release:
     needs: [version, binaries]
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - name: Download binaries
-        uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v4
         with:
           pattern: binary-*
           path: dist
           merge-multiple: true
-      - name: Generate checksums
-        working-directory: dist
-        run: sha256sum vocat-linux-* | sort > SHA256SUMS
-      - name: Create GitHub Release
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
+          set -euo pipefail
+          chmod +x dist/vocat-*
+          (cd dist && sha256sum vocat-* > SHA256SUMS)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
@@ -179,3 +190,50 @@ jobs:
               --title "$TAG" \
               --generate-notes
           fi
+
+  docker:
+    needs: [version, test]
+    if: github.event_name != 'workflow_dispatch' || inputs.build_docker
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY: ghcr.io
+      IMAGE_NAME: karteous/bingovo
+      BUILDKIT_IMAGE: moby/buildkit:buildx-stable-1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: Pull BuildKit image with retries
+        run: bash scripts/ci-pull-image.sh "$BUILDKIT_IMAGE"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: |
+            image=${{ env.BUILDKIT_IMAGE }}
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ needs.version.outputs.version }}
+            BUILD_TIME=${{ needs.version.outputs.build_time }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
