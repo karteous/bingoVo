@@ -359,10 +359,11 @@ export function SIPGatewayCard({
 
   const onApplyYakJson = (raw: string) => {
     setYakJsonText(raw);
-    const trimmed = raw.trim();
-    if (!trimmed.startsWith("{")) return;
+    const firstBrace = raw.indexOf("{");
+    const lastBrace = raw.lastIndexOf("}");
+    if (firstBrace < 0 || lastBrace <= firstBrace) return;
     try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const parsed = JSON.parse(raw.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
       const next: Partial<SIPGatewayForm> = {};
       const filled: string[] = [];
       if (typeof parsed.token === "string" && parsed.token.trim()) {
@@ -398,6 +399,7 @@ export function SIPGatewayCard({
       // Wait for complete JSON paste.
     }
   };
+  const deviceExtensions = (devices ?? []).filter((d) => (d.sipExtension || "").trim() !== "");
   const deviceOptions = [
     { value: "", label: t("自动选择首个在线设备") },
     ...(devices ?? []).map((d) => ({
@@ -576,18 +578,18 @@ export function SIPGatewayCard({
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                   <div className="space-y-1">
                     <div className={LABEL_ROW_CLASS}>
-                      <label className={LABEL_CLASS}>{t("手机登录账号")}</label>
+                      <label className={LABEL_CLASS}>{t("全局登录账号（选填）")}</label>
                     </div>
                     <Input
                       value={form.username}
                       onChange={(e) => patch({ username: e.target.value })}
-                      placeholder="1000"
+                      placeholder={t("留空则仅使用各设备独立分机号")}
                       className="font-mono"
                     />
                   </div>
                   <div className="space-y-1">
                     <div className={LABEL_ROW_CLASS}>
-                      <label className={LABEL_CLASS}>{t("手机登录密码")}</label>
+                      <label className={LABEL_CLASS}>{t("SIP 统一登录密码")}</label>
                       {form.hasPassword && !form.clearPassword ? (
                         <button
                           type="button"
@@ -611,8 +613,21 @@ export function SIPGatewayCard({
                       }
                       autoComplete="new-password"
                     />
+                    <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                      {t("所有设备独立分机与全局账号共用此登录密码（用于公网鉴权防盗打）。")}
+                    </p>
                   </div>
                 </div>
+                {deviceExtensions.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-gray-200/70 bg-white/70 px-3 py-2 text-xs dark:border-white/10 dark:bg-black/20">
+                    <span className="font-medium text-gray-600 dark:text-gray-300">{t("已配置设备分机")}：</span>
+                    {deviceExtensions.map((d) => (
+                      <Tag key={d.id} type="info">
+                        {d.name ? `${d.name}: ${d.sipExtension}` : `${d.id}: ${d.sipExtension}`}
+                      </Tag>
+                    ))}
+                  </div>
+                ) : null}
               </>
             ) : (
               <>

@@ -1687,5 +1687,10 @@ export const EN_DICT: Record<string, string> = {
   "用于内置 SIP 服务器模式多设备独立登录（密码与 SIP 网关相同），该分机的拨号、短信与来电将自动绑定到此设备。": "Used in Built-in SIP Server mode to log in per device (shares the SIP gateway password); calls, SMS, and incoming alerts on this extension are bound to this device.",
   "多设备独立分机：": "Per-device extensions:",
   "可在「设备管理 -> 配置」为每个设备设置独立 SIP 分机号（如 1001、1002），手机端使用对应分机号与上方密码注册后，拨号、短信与来电将自动绑定到该设备。": "Set an optional SIP extension (e.g. 1001, 1002) in Devices -> Config to bind each device's calls, SMS, and incoming alerts to its own SIP login (using the same gateway password).",
+  "全局登录账号（选填）": "Global Login Username (Optional)",
+  "留空则仅使用各设备独立分机号": "Leave blank to use per-device extensions only",
+  "SIP 统一登录密码": "Shared SIP Login Password",
+  "所有设备独立分机与全局账号共用此登录密码（用于公网鉴权防盗打）。": "All device extensions and the global username share this password for authentication.",
+  "已配置设备分机": "Configured Device Extensions",
 
 };

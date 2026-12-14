@@ -159,6 +159,7 @@ export interface DeviceListItem {
   esimTransport: string;
   smsEnabled: boolean;
   smsStorage?: SMSStorageUsage;
+  sipExtension?: string;
 	  networkEnabled: boolean;
   vowifiEnabled: boolean;
   vowifiActive?: boolean;

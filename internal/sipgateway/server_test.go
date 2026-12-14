@@ -55,11 +55,22 @@ func TestServerModeConfigValidation(t *testing.T) {
 		t.Fatalf("expected IsServerMode() == true")
 	}
 
+	// Server mode allows blank global username when per-device extensions are used.
 	if _, err := NormalizeAndValidate(Config{
 		Enabled: true,
 		Mode:    ModeServer,
+	}); err != nil {
+		t.Fatalf("expected server mode without global username to be valid, got %v", err)
+	}
+
+	// Client mode still requires username when enabled.
+	if _, err := NormalizeAndValidate(Config{
+		Enabled:   true,
+		Mode:      ModeClient,
+		Server:    "sip.linphone.org",
+		TargetURI: "me",
 	}); err == nil {
-		t.Fatal("expected error when server mode enabled without username")
+		t.Fatal("expected error when client mode enabled without username")
 	}
 }
 

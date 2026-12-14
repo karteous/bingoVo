@@ -156,6 +156,21 @@ func (s *Server) handleSIPGatewaySettings(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, "invalid_sip_gateway_config", "SIP password is required when enabling the gateway")
 			return
 		}
+		if cfg.Enabled && cfg.IsServerMode() && strings.TrimSpace(cfg.Username) == "" {
+			hasExt := false
+			if devices, listErr := s.store.ListDevices(r.Context()); listErr == nil {
+				for _, d := range devices {
+					if d.SIPExtension() != "" {
+						hasExt = true
+						break
+					}
+				}
+			}
+			if !hasExt {
+				writeError(w, http.StatusBadRequest, "invalid_sip_gateway_config", "SIP username is required when no device has a SIP extension configured")
+				return
+			}
+		}
 
 		saved, hasPassword, err := sipgateway.SaveConfig(r.Context(), s.store, cfg, newPassword, request.ClearPassword)
 		if err != nil {

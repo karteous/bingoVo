@@ -203,3 +203,47 @@ func TestDeviceSIPExtensionAPI(t *testing.T) {
 		t.Fatalf("PUT dev2 status = %d, body = %s", rec.Code, rec.Body)
 	}
 }
+
+func TestServerModeOptionalGlobalUsername(t *testing.T) {
+	test := newSettingsAPITest(t)
+	test.server.initSIPGateway()
+	ctx := context.Background()
+
+	// 1. Server mode enabled with empty username and no device extensions -> 400.
+	rec := test.request(t, http.MethodPut, "/api/settings/sip-gateway", `{
+		"enabled": true,
+		"mode": "server",
+		"port": 15060,
+		"username": "",
+		"password": "secret-password"
+	}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when neither global username nor device extension exists, got %d body=%s", rec.Code, rec.Body)
+	}
+
+	// 2. Add a device with sip_extension -> enabling server mode with empty global username succeeds.
+	dev := store.Device{
+		ID:            "dev1",
+		Name:          "SIM1",
+		DeviceType:    store.DeviceTypePCIeEC20EC25,
+		DeviceBackend: "at",
+		ESIMTransport: "at",
+	}
+	if err := dev.SetSIPExtension("1001"); err != nil {
+		t.Fatalf("SetSIPExtension: %v", err)
+	}
+	if err := test.server.store.UpsertDevice(ctx, dev); err != nil {
+		t.Fatalf("upsert dev1: %v", err)
+	}
+
+	rec = test.request(t, http.MethodPut, "/api/settings/sip-gateway", `{
+		"enabled": true,
+		"mode": "server",
+		"port": 15060,
+		"username": "",
+		"password": "secret-password"
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when device has sip_extension, got %d body=%s", rec.Code, rec.Body)
+	}
+}

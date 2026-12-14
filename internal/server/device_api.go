@@ -2048,6 +2048,7 @@ func (s *Server) configuredDeviceSummary(
 	result["maintenance_phase"] = dataRuntime.MaintenancePhase
 	result["network_error"] = dataRuntime.LastError
 	result["vowifi_enabled"] = config.VoWiFiEnabled
+	result["sip_extension"] = config.SIPExtension()
 	var runtimeResponse map[string]any
 	runtimeMatchesCard := true
 	if s.vowifi != nil {

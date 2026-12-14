@@ -250,7 +250,7 @@ func NormalizeAndValidate(cfg Config) (Config, error) {
 		if cfg.Mode == ModeClient && cfg.Server == "" {
 			return cfg, errors.New("SIP server is required when gateway is enabled")
 		}
-		if cfg.Username == "" {
+		if cfg.Mode == ModeClient && cfg.Username == "" {
 			return cfg, errors.New("SIP username is required when gateway is enabled")
 		}
 		if cfg.Mode == ModeClient && cfg.TargetURI == "" {
