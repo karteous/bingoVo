@@ -236,7 +236,12 @@ func (g *Gateway) Start(ctx context.Context) {
 		default:
 		}
 
-		err := g.runSession(ctx, cfg)
+		var err error
+		if cfg.IsServerMode() {
+			err = g.runServer(ctx, cfg)
+		} else {
+			err = g.runSession(ctx, cfg)
+		}
 		g.closeActiveSession()
 
 		if ctx.Err() != nil {
@@ -532,13 +537,78 @@ func (g *Gateway) resolveDialDevice(ctx context.Context, hint string) (string, e
 	return "", errors.New("no online device available")
 }
 
+func (g *Gateway) resolveDialDeviceByIndex(ctx context.Context, index int) (string, error) {
+	if g.backend == nil {
+		return "", errors.New("backend unavailable")
+	}
+	if index < 1 {
+		return g.resolveDialDevice(ctx, "")
+	}
+	devices := g.backend.ListDevices(ctx)
+	if len(devices) == 0 {
+		return "", errors.New("no devices available")
+	}
+	if index > len(devices) {
+		return "", fmt.Errorf("device index %d out of range (total %d)", index, len(devices))
+	}
+	d := devices[index-1]
+	if !d.Online {
+		return "", fmt.Errorf("device %s is offline", firstNonEmpty(d.Name, d.ID))
+	}
+	return d.ID, nil
+}
+
+// parseServerDialTarget extracts the dialed number or optional *<index>*<number> prefix from Request-URI.
+func parseServerDialTarget(requestURI, selfUsername string) (deviceIndex int, number string, isSelf bool) {
+	user := strings.TrimSpace(requestURI)
+	user = strings.Trim(user, "<>")
+	if semi := strings.IndexByte(user, ';'); semi >= 0 {
+		user = user[:semi]
+	}
+	lower := strings.ToLower(user)
+	switch {
+	case strings.HasPrefix(lower, "sip:"):
+		user = user[4:]
+	case strings.HasPrefix(lower, "sips:"):
+		user = user[5:]
+	case strings.HasPrefix(lower, "tel:"):
+		user = user[4:]
+	}
+	if at := strings.IndexByte(user, '@'); at >= 0 {
+		user = user[:at]
+	}
+	user = strings.TrimSpace(user)
+	if user == "" {
+		return 0, "", false
+	}
+	if selfUsername != "" && strings.EqualFold(user, strings.TrimSpace(selfUsername)) {
+		return 0, "", true
+	}
+	if strings.HasPrefix(user, "*") {
+		if rest, ok := strings.CutPrefix(user, "*"); ok {
+			if idxStr, numPart, hasSecondStar := strings.Cut(rest, "*"); hasSecondStar && idxStr != "" {
+				if idx, err := strconv.Atoi(idxStr); err == nil && idx >= 1 && validDialNumber(numPart) {
+					return idx, numPart, false
+				}
+			}
+		}
+	}
+	if validDialNumber(user) {
+		return 0, user, false
+	}
+	return 0, "", false
+}
+
 // sipSession represents a single connected SIP transport session.
 type sipSession struct {
 	gateway       *Gateway
 	cfg           Config
 	conn          net.Conn
 	packetConn    net.PacketConn
+	writeFn       func([]byte) error
 	isDatagram    bool
+	isServerSide  bool
+	transport     string
 	localIP       net.IP
 	localPort     int
 	localAddrStr  string
@@ -551,6 +621,7 @@ type sipSession struct {
 
 	regMu      sync.RWMutex
 	registered bool
+	peerTarget string
 
 	txMu  sync.Mutex
 	txMap map[txKey]chan *sipMessage
@@ -730,6 +801,22 @@ func (s *sipSession) setRegistered(v bool) {
 	s.regMu.Unlock()
 }
 
+func (s *sipSession) peerTargetURI() string {
+	s.regMu.RLock()
+	target := s.peerTarget
+	s.regMu.RUnlock()
+	if target != "" {
+		return target
+	}
+	return s.cfg.TargetURI
+}
+
+func (s *sipSession) setPeerTarget(uri string) {
+	s.regMu.Lock()
+	s.peerTarget = uri
+	s.regMu.Unlock()
+}
+
 func isFakeIPBenchRange(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -779,11 +866,21 @@ func (s *sipSession) localBindIP() net.IP {
 }
 
 func (s *sipSession) transportUpper() string {
+	if s.transport != "" {
+		return strings.ToUpper(s.transport)
+	}
 	return strings.ToUpper(s.cfg.Transport)
 }
 
+func (s *sipSession) transportLower() string {
+	if s.transport != "" {
+		return strings.ToLower(s.transport)
+	}
+	return strings.ToLower(s.cfg.Transport)
+}
+
 func (s *sipSession) contactHeader() string {
-	return fmt.Sprintf("Contact: <sip:%s@%s;transport=%s>", s.cfg.Username, s.localAddrStr, s.cfg.Transport)
+	return fmt.Sprintf("Contact: <sip:%s@%s;transport=%s>", s.cfg.Username, s.localAddrStr, s.transportLower())
 }
 
 func (s *sipSession) aorURI() string {
@@ -793,6 +890,9 @@ func (s *sipSession) aorURI() string {
 func (s *sipSession) writeRaw(data []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.writeFn != nil {
+		return s.writeFn(data)
+	}
 	_ = s.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_, err := s.conn.Write(data)
 	_ = s.conn.SetWriteDeadline(time.Time{})
@@ -1066,7 +1166,7 @@ func parseSIPInfoDTMF(req *sipMessage) byte {
 
 func (s *sipSession) handleIncomingMessage(req *sipMessage) {
 	from := req.value("From")
-	if !s.cfg.IsCallerAllowed(from) {
+	if !s.isServerSide && !s.cfg.IsCallerAllowed(from) {
 		s.gateway.logger.Warn("SIP MESSAGE rejected (caller not in allowlist)", "from", from, "target_uri", s.cfg.TargetURI)
 		_ = s.writeRaw(buildSIPResponse(req, 403, "Forbidden", s.fromTag, nil, nil))
 		return
@@ -1075,8 +1175,8 @@ func (s *sipSession) handleIncomingMessage(req *sipMessage) {
 	_ = s.writeRaw(buildSIPResponse(req, 200, "OK", s.fromTag, nil, nil))
 
 	replyTarget := canonicalAOR(from)
-	if replyTarget == "" {
-		replyTarget = s.cfg.TargetURI
+	if s.isServerSide || replyTarget == "" {
+		replyTarget = s.peerTargetURI()
 	}
 
 	body, ok := extractSIPMessageText(req.value("Content-Type"), req.Body)
@@ -1209,7 +1309,7 @@ func validDialNumber(v string) bool {
 func (s *sipSession) handleIncomingInvite(req *sipMessage) {
 	from := req.value("From")
 	s.gateway.logger.Info("SIP incoming INVITE received", "from", from, "call_id", req.value("Call-ID"))
-	if !s.cfg.IsCallerAllowed(from) {
+	if !s.isServerSide && !s.cfg.IsCallerAllowed(from) {
 		s.gateway.logger.Warn("SIP INVITE rejected (403 caller not in allowlist)", "from", from, "target_uri", s.cfg.TargetURI)
 		_ = s.writeRaw(buildSIPResponse(req, 403, "Forbidden", s.fromTag, nil, nil))
 		return
@@ -1397,13 +1497,17 @@ func (bc *bridgeCall) sendSIPInviteAttempt(ctx context.Context, displayName stri
 	if fromDisplay == "" {
 		fromHdr = fmt.Sprintf("<%s>;tag=%s", s.aorURI(), localTag)
 	}
-	toHdr := fmt.Sprintf("<%s>", s.cfg.TargetURI)
+	targetURI := s.peerTargetURI()
+	toHdr := fmt.Sprintf("<%s>", targetURI)
+	if s.isServerSide {
+		toHdr = fmt.Sprintf("<%s>", s.aorURI())
+	}
 	offer := rtp.offerSDP(s.advertiseRTPAddress())
 
 	bc.sipCallID = sipCallID
 	bc.localFrom = fromHdr
 	bc.remoteTo = toHdr
-	bc.remoteTarget = s.cfg.TargetURI
+	bc.remoteTarget = targetURI
 
 	s.dialogMu.Lock()
 	s.dialogs[sipCallID] = bc
@@ -1425,7 +1529,7 @@ func (bc *bridgeCall) sendSIPInviteAttempt(ctx context.Context, displayName stri
 		if authHeader != "" {
 			headers = append(headers, authHeader)
 		}
-		return buildSIPRequest("INVITE", s.cfg.TargetURI, headers, offer)
+		return buildSIPRequest("INVITE", targetURI, headers, offer)
 	}
 
 	cseq := s.nextCSeq()
@@ -1441,7 +1545,7 @@ func (bc *bridgeCall) sendSIPInviteAttempt(ctx context.Context, displayName stri
 		}
 		cseq = s.nextCSeq()
 		branch = "z9hG4bK" + randomHex(8)
-		authHdr := buildDigestAuthorizationHeader(ch, s.cfg.EffectiveAuthUsername(), s.cfg.Password, "INVITE", s.cfg.TargetURI, randomHex(8), 1)
+		authHdr := buildDigestAuthorizationHeader(ch, s.cfg.EffectiveAuthUsername(), s.cfg.Password, "INVITE", targetURI, randomHex(8), 1)
 		resp, err = bc.waitInviteFinal(ctx, cseq, branch, buildInv(cseq, branch, authHdr))
 		if err != nil {
 			return false, 0, err
@@ -1530,7 +1634,7 @@ func (bc *bridgeCall) waitInviteFinal(ctx context.Context, cseq uint32, branch s
 
 func (bc *bridgeCall) sendCancel(cseq uint32, branch string) {
 	s := bc.session
-	req := buildSIPRequest("CANCEL", s.cfg.TargetURI, []string{
+	req := buildSIPRequest("CANCEL", s.peerTargetURI(), []string{
 		fmt.Sprintf("Via: SIP/2.0/%s %s;branch=%s;rport", s.transportUpper(), s.localAddrStr, branch),
 		"Max-Forwards: 70",
 		"From: " + bc.localFrom,
@@ -1548,7 +1652,7 @@ func (bc *bridgeCall) sendRejectedACK(cseq uint32, branch string, resp *sipMessa
 	if to == "" {
 		to = bc.remoteTo
 	}
-	req := buildSIPRequest("ACK", s.cfg.TargetURI, []string{
+	req := buildSIPRequest("ACK", s.peerTargetURI(), []string{
 		fmt.Sprintf("Via: SIP/2.0/%s %s;branch=%s;rport", s.transportUpper(), s.localAddrStr, branch),
 		"Max-Forwards: 70",
 		"From: " + bc.localFrom,
@@ -1562,7 +1666,7 @@ func (bc *bridgeCall) sendRejectedACK(cseq uint32, branch string, resp *sipMessa
 
 func (bc *bridgeCall) sendDialogACK(cseq uint32) {
 	s := bc.session
-	target := firstNonEmpty(bc.remoteTarget, s.cfg.TargetURI)
+	target := firstNonEmpty(bc.remoteTarget, s.peerTargetURI())
 	headers := []string{
 		fmt.Sprintf("Via: SIP/2.0/%s %s;branch=z9hG4bK%s;rport", s.transportUpper(), s.localAddrStr, randomHex(8)),
 		"Max-Forwards: 70",
@@ -1585,7 +1689,7 @@ func (bc *bridgeCall) sendDialogBYE() {
 	if s == nil || bc.sipCallID == "" {
 		return
 	}
-	target := firstNonEmpty(bc.remoteTarget, s.cfg.TargetURI)
+	target := firstNonEmpty(bc.remoteTarget, s.peerTargetURI())
 	cseq := s.nextCSeq()
 	headers := []string{
 		fmt.Sprintf("Via: SIP/2.0/%s %s;branch=z9hG4bK%s;rport", s.transportUpper(), s.localAddrStr, randomHex(8)),
@@ -1834,6 +1938,12 @@ func (bc *bridgeCall) runTestCall() {
 }
 
 func (bc *bridgeCall) bridgeMediaLoop(direction string) {
+	media := bc.media
+	rtp := bc.rtp
+	if media == nil || rtp == nil {
+		return
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1858,7 +1968,7 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 	go func() {
 		defer bc.stop()
 		for {
-			samples, err := bc.media.ReadPCM(ctx)
+			samples, err := media.ReadPCM(ctx)
 			if err != nil {
 				recordErr(&downlinkErr, err)
 				return
@@ -1867,7 +1977,7 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 			if recorder != nil {
 				recorder.AddDownlink(samples)
 			}
-			if err := bc.rtp.WritePCM(samples); err != nil {
+			if err := rtp.WritePCM(samples); err != nil {
 				recordErr(&downlinkErr, err)
 				return
 			}
@@ -1878,7 +1988,7 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 	go func() {
 		defer bc.stop()
 		for {
-			samples, err := bc.rtp.ReadPCM(ctx)
+			samples, err := rtp.ReadPCM(ctx)
 			if err != nil {
 				recordErr(&uplinkErr, err)
 				return
@@ -1887,7 +1997,7 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 			if recorder != nil {
 				recorder.AddUplink(samples)
 			}
-			if err := bc.media.WritePCM(samples); err != nil {
+			if err := media.WritePCM(samples); err != nil {
 				recordErr(&uplinkErr, err)
 				return
 			}

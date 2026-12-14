@@ -23,6 +23,8 @@ import { NotificationDeviceScope, PasswordInput } from "./controls";
 
 interface SIPGatewayConfigDTO {
   enabled: boolean;
+  mode?: "client" | "server";
+  listenAddress?: string;
   server: string;
   port: number;
   transport: "tls" | "tcp" | "udp";
@@ -69,6 +71,8 @@ interface SIPGatewayResponse {
 
 interface SIPGatewayForm {
   enabled: boolean;
+  mode: "client" | "server";
+  listenAddress: string;
   server: string;
   port: string;
   transport: "tls" | "tcp" | "udp";
@@ -92,6 +96,8 @@ interface SIPGatewayForm {
 
 const DEFAULT_FORM: SIPGatewayForm = {
   enabled: false,
+  mode: "client",
+  listenAddress: "",
   server: "sip.linphone.org",
   port: "5061",
   transport: "tls",
@@ -116,12 +122,15 @@ const DEFAULT_FORM: SIPGatewayForm = {
 const LABEL_CLASS = "text-xs font-bold uppercase tracking-wider text-gray-500";
 
 function formFromDTO(cfg: SIPGatewayConfigDTO): SIPGatewayForm {
+  const mode = cfg.mode === "server" ? "server" : "client";
   return {
     enabled: cfg.enabled === true,
+    mode,
+    listenAddress: cfg.listenAddress || "",
     server: cfg.server || "sip.linphone.org",
-    port: String(cfg.port || 5061),
-    transport: cfg.transport || "tls",
-    network: cfg.network || "ipv6",
+    port: String(cfg.port || (mode === "server" ? 5060 : 5061)),
+    transport: cfg.transport || (mode === "server" ? "udp" : "tls"),
+    network: cfg.network || (mode === "server" ? "auto" : "ipv6"),
     domain: cfg.domain && cfg.domain !== cfg.server ? cfg.domain : "",
     username: cfg.username || "",
     authUsername: cfg.authUsername || "",
@@ -140,12 +149,12 @@ function formFromDTO(cfg: SIPGatewayConfigDTO): SIPGatewayForm {
   };
 }
 
-function statusMeta(state: SIPGatewayStatusDTO["state"], t: (s: string) => string) {
+function statusMeta(state: SIPGatewayStatusDTO["state"], mode: SIPGatewayForm["mode"], t: (s: string) => string) {
   switch (state) {
     case "registered":
-      return { type: "success" as const, label: t("已注册") };
+      return { type: "success" as const, label: mode === "server" ? t("手机已在线") : t("已注册") };
     case "connecting":
-      return { type: "warning" as const, label: t("连接中") };
+      return { type: "warning" as const, label: mode === "server" ? t("等待手机注册") : t("连接中") };
     case "error":
       return { type: "danger" as const, label: t("连接异常") };
     default:
@@ -217,6 +226,8 @@ export function SIPGatewayCard({
     try {
       const body: Record<string, unknown> = {
         enabled: form.enabled,
+        mode: form.mode,
+        listenAddress: form.listenAddress.trim(),
         server: form.server.trim(),
         port,
         transport: form.transport,
@@ -280,7 +291,8 @@ export function SIPGatewayCard({
     }
   };
 
-  const badge = statusMeta(status.state, t);
+  const isServer = form.mode === "server";
+  const badge = statusMeta(status.state, form.mode, t);
   const deviceOptions = [
     { value: "", label: t("自动选择首个在线设备") },
     ...(devices ?? []).map((d) => ({
@@ -340,10 +352,10 @@ export function SIPGatewayCard({
                 <div className="space-y-1 text-xs text-gray-600 dark:text-gray-300">
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                     <span>
-                      {t("本机出口")}：<span className="font-mono">{status.localAddress || "--"}</span>
+                      {isServer ? t("监听地址") : t("本机出口")}：<span className="font-mono">{status.localAddress || "--"}</span>
                     </span>
                     <span>
-                      {t("远端节点")}：<span className="font-mono">{status.remoteAddress || "--"}</span>
+                      {isServer ? t("已注册手机") : t("远端节点")}：<span className="font-mono">{status.remoteAddress || "--"}</span>
                     </span>
                   </div>
                   {status.activeCall ? (
@@ -365,7 +377,7 @@ export function SIPGatewayCard({
                     onClick={() => void onReconnect()}
                     icon={<ArrowSyncRegular />}
                   >
-                    {t("重新连接")}
+                    {isServer ? t("重启服务") : t("重新连接")}
                   </Button>
                   <Button
                     size="small"
@@ -383,73 +395,140 @@ export function SIPGatewayCard({
             </div>
           )}
 
-          {/* 服务器与网络 */}
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
-            <div className="space-y-1 md:col-span-2">
-              <label className={LABEL_CLASS}>{t("SIP 服务器")}</label>
-              <Input
-                value={form.server}
-                onChange={(e) => patch({ server: e.target.value })}
-                placeholder="sip.linphone.org"
-                className="font-mono"
-              />
-            </div>
+          {/* 运行模式 */}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <div className="space-y-1">
-              <label className={LABEL_CLASS}>{t("端口")}</label>
-              <Input
-                value={form.port}
-                onChange={(e) => patch({ port: e.target.value })}
-                placeholder="5061"
-                className="font-mono"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className={LABEL_CLASS}>{t("传输协议")}</label>
+              <label className={LABEL_CLASS}>{t("运行模式")}</label>
               <Select
-                value={form.transport}
+                value={form.mode}
                 onChange={(val) => {
-                  const nextTransport = val as SIPGatewayForm["transport"];
-                  const nextPort = nextTransport === "tls" && form.port === "5060"
-                    ? "5061"
-                    : nextTransport !== "tls" && form.port === "5061"
-                      ? "5060"
+                  const nextMode = val as SIPGatewayForm["mode"];
+                  const nextPort = nextMode === "server" && form.port === "5061"
+                    ? "5060"
+                    : nextMode === "client" && form.transport === "tls" && form.port === "5060"
+                      ? "5061"
                       : form.port;
-                  patch({ transport: nextTransport, port: nextPort });
+                  const nextNetwork = nextMode === "server" && form.network === "ipv6"
+                    ? "auto"
+                    : form.network;
+                  patch({ mode: nextMode, port: nextPort, network: nextNetwork });
                 }}
                 options={[
-                  { value: "tls", label: "TLS (5061)" },
-                  { value: "tcp", label: "TCP (5060)" },
-                  { value: "udp", label: "UDP (5060)" },
+                  { value: "server", label: t("内置 SIP 服务器（手机直连 · 只需 1 个账号）") },
+                  { value: "client", label: t("外连 SIP 服务器（如 sip.linphone.org）") },
                 ]}
               />
+            </div>
+            <div className="flex items-end pb-1 text-xs text-gray-500 dark:text-gray-400">
+              {isServer
+                ? t("手机 SIP App（如 Linphone / Groundwire / Zoiper）直接注册到本机，输入手机号即可呼出。")
+                : t("通过外部公共 SIP 服务器注册中转，适合无公网 IP 环境。")}
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <div className="space-y-1">
-              <label className={LABEL_CLASS}>{t("IP 网络栈")}</label>
-              <Select
-                value={form.network}
-                onChange={(val) => patch({ network: val as SIPGatewayForm["network"] })}
-                options={[
-                  { value: "ipv6", label: t("仅 IPv6（推荐纯 IPv6 环境）") },
-                  { value: "auto", label: t("自动（IPv6 优先）") },
-                  { value: "ipv4", label: t("仅 IPv4") },
-                ]}
-              />
+          {/* 服务器与网络 */}
+          {isServer ? (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>{t("监听端口（UDP+TCP）")}</label>
+                <Input
+                  value={form.port}
+                  onChange={(e) => patch({ port: e.target.value })}
+                  placeholder="5060"
+                  className="font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>{t("IP 网络栈")}</label>
+                <Select
+                  value={form.network}
+                  onChange={(val) => patch({ network: val as SIPGatewayForm["network"] })}
+                  options={[
+                    { value: "auto", label: t("自动双栈（IPv4 + IPv6）") },
+                    { value: "ipv6", label: t("仅 IPv6（推荐纯 IPv6 环境）") },
+                    { value: "ipv4", label: t("仅 IPv4") },
+                  ]}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>{t("默认拨出设备")}</label>
+                <Select
+                  value={form.defaultDeviceId}
+                  onChange={(defaultDeviceId) => patch({ defaultDeviceId })}
+                  options={deviceOptions}
+                />
+              </div>
             </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
+              <div className="space-y-1 md:col-span-2">
+                <label className={LABEL_CLASS}>{t("SIP 服务器")}</label>
+                <Input
+                  value={form.server}
+                  onChange={(e) => patch({ server: e.target.value })}
+                  placeholder="sip.linphone.org"
+                  className="font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>{t("端口")}</label>
+                <Input
+                  value={form.port}
+                  onChange={(e) => patch({ port: e.target.value })}
+                  placeholder="5061"
+                  className="font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>{t("传输协议")}</label>
+                <Select
+                  value={form.transport}
+                  onChange={(val) => {
+                    const nextTransport = val as SIPGatewayForm["transport"];
+                    const nextPort = nextTransport === "tls" && form.port === "5060"
+                      ? "5061"
+                      : nextTransport !== "tls" && form.port === "5061"
+                        ? "5060"
+                        : form.port;
+                    patch({ transport: nextTransport, port: nextPort });
+                  }}
+                  options={[
+                    { value: "tls", label: "TLS (5061)" },
+                    { value: "tcp", label: "TCP (5060)" },
+                    { value: "udp", label: "UDP (5060)" },
+                  ]}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className={isServer ? "grid grid-cols-1 gap-4 md:grid-cols-2" : "grid grid-cols-1 gap-4 md:grid-cols-3"}>
+            {!isServer ? (
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>{t("IP 网络栈")}</label>
+                <Select
+                  value={form.network}
+                  onChange={(val) => patch({ network: val as SIPGatewayForm["network"] })}
+                  options={[
+                    { value: "ipv6", label: t("仅 IPv6（推荐纯 IPv6 环境）") },
+                    { value: "auto", label: t("自动（IPv6 优先）") },
+                    { value: "ipv4", label: t("仅 IPv4") },
+                  ]}
+                />
+              </div>
+            ) : null}
             <div className="space-y-1">
-              <label className={LABEL_CLASS}>{t("网关账号用户名（账号 B）")}</label>
+              <label className={LABEL_CLASS}>{isServer ? t("手机登录账号") : t("网关账号用户名（账号 B）")}</label>
               <Input
                 value={form.username}
                 onChange={(e) => patch({ username: e.target.value })}
-                placeholder="vocat_gw"
+                placeholder={isServer ? "1000" : "vocat_gw"}
                 className="font-mono"
               />
             </div>
             <div className="space-y-1">
               <div className="flex items-center justify-between">
-                <label className={LABEL_CLASS}>{t("网关账号密码")}</label>
+                <label className={LABEL_CLASS}>{isServer ? t("手机登录密码") : t("网关账号密码")}</label>
                 {form.hasPassword && !form.clearPassword ? (
                   <button
                     type="button"
@@ -476,42 +555,46 @@ export function SIPGatewayCard({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="space-y-1">
-              <label className={LABEL_CLASS}>{t("接收端手机账号 / SIP URI（账号 A）")}</label>
-              <Input
-                value={form.targetUri}
-                onChange={(e) => patch({ targetUri: e.target.value })}
-                placeholder="me 或 sip:me@sip.linphone.org"
-                className="font-mono"
-              />
-              <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                {t("手机端 Linphone 登录此账号后，VoCat 来电会自动呼叫该账号并触发 iOS 锁屏提醒。")}
-              </p>
+          {!isServer ? (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>{t("接收端手机账号 / SIP URI（账号 A）")}</label>
+                <Input
+                  value={form.targetUri}
+                  onChange={(e) => patch({ targetUri: e.target.value })}
+                  placeholder="me 或 sip:me@sip.linphone.org"
+                  className="font-mono"
+                />
+                <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                  {t("手机端 Linphone 登录此账号后，VoCat 来电会自动呼叫该账号并触发 iOS 锁屏提醒。")}
+                </p>
+              </div>
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>{t("默认拨出设备")}</label>
+                <Select
+                  value={form.defaultDeviceId}
+                  onChange={(defaultDeviceId) => patch({ defaultDeviceId })}
+                  options={deviceOptions}
+                />
+                <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                  {t("通过 SIP 消息或二次拨号发起去电时默认使用的模组或 VoWiFi 线路。")}
+                </p>
+              </div>
             </div>
-            <div className="space-y-1">
-              <label className={LABEL_CLASS}>{t("默认拨出设备")}</label>
-              <Select
-                value={form.defaultDeviceId}
-                onChange={(defaultDeviceId) => patch({ defaultDeviceId })}
-                options={deviceOptions}
-              />
-              <p className="text-[11px] text-gray-500 dark:text-gray-400">
-                {t("通过 SIP 消息或二次拨号发起去电时默认使用的模组或 VoWiFi 线路。")}
-              </p>
-            </div>
-          </div>
+          ) : null}
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="space-y-1">
-              <label className={LABEL_CLASS}>{t("允许触发去电的白名单账号（选填）")}</label>
-              <Input
-                value={form.allowedCallersText}
-                onChange={(e) => patch({ allowedCallersText: e.target.value })}
-                placeholder={t("留空则仅允许上方“接收端手机账号”")}
-                className="font-mono"
-              />
-            </div>
+          <div className={isServer ? "grid grid-cols-1 gap-4" : "grid grid-cols-1 gap-4 md:grid-cols-2"}>
+            {!isServer ? (
+              <div className="space-y-1">
+                <label className={LABEL_CLASS}>{t("允许触发去电的白名单账号（选填）")}</label>
+                <Input
+                  value={form.allowedCallersText}
+                  onChange={(e) => patch({ allowedCallersText: e.target.value })}
+                  placeholder={t("留空则仅允许上方“接收端手机账号”")}
+                  className="font-mono"
+                />
+              </div>
+            ) : null}
             <div className="flex items-center justify-between gap-4 rounded-xl bg-gray-50 px-4 py-3 dark:bg-white/5">
               <div>
                 <div className="text-sm font-medium text-gray-800 dark:text-gray-100">
@@ -550,24 +633,37 @@ export function SIPGatewayCard({
             </button>
             {showAdvanced ? (
               <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
+                {isServer ? (
+                  <div className="space-y-1">
+                    <label className={LABEL_CLASS}>{t("监听绑定 IP（选填）")}</label>
+                    <Input
+                      value={form.listenAddress}
+                      onChange={(e) => patch({ listenAddress: e.target.value })}
+                      placeholder={t("留空监听全部网卡")}
+                      className="font-mono"
+                    />
+                  </div>
+                ) : null}
                 <div className="space-y-1">
                   <label className={LABEL_CLASS}>{t("SIP 域名（选填）")}</label>
                   <Input
                     value={form.domain}
                     onChange={(e) => patch({ domain: e.target.value })}
-                    placeholder={form.server || "sip.linphone.org"}
+                    placeholder={isServer ? "vocat" : (form.server || "sip.linphone.org")}
                     className="font-mono"
                   />
                 </div>
-                <div className="space-y-1">
-                  <label className={LABEL_CLASS}>{t("鉴权用户名（选填）")}</label>
-                  <Input
-                    value={form.authUsername}
-                    onChange={(e) => patch({ authUsername: e.target.value })}
-                    placeholder={form.username || t("默认同网关用户名")}
-                    className="font-mono"
-                  />
-                </div>
+                {!isServer ? (
+                  <div className="space-y-1">
+                    <label className={LABEL_CLASS}>{t("鉴权用户名（选填）")}</label>
+                    <Input
+                      value={form.authUsername}
+                      onChange={(e) => patch({ authUsername: e.target.value })}
+                      placeholder={form.username || t("默认同网关用户名")}
+                      className="font-mono"
+                    />
+                  </div>
+                ) : null}
                 <div className="space-y-1">
                   <label className={LABEL_CLASS}>{t("注册刷新周期（秒）")}</label>
                   <Input
@@ -611,14 +707,29 @@ export function SIPGatewayCard({
           <div className="flex items-start gap-2.5 rounded-xl border border-indigo-200/70 bg-indigo-50/60 p-3.5 text-xs leading-relaxed text-indigo-900 dark:border-indigo-500/20 dark:bg-indigo-500/10 dark:text-indigo-200">
             <InfoRegular className="mt-0.5 h-4 w-4 shrink-0" />
             <div className="space-y-1">
-              <div>
-                <strong>{t("使用提示：")}</strong>
-                {t("准备两个免费 sip.linphone.org 账号，账号 A 登录 iOS Linphone，账号 B 填入上方配置。请在 iOS Linphone 设置中将「媒体加密」设为「无」或「可选」（SRTP 非强制），并确保宿主机防火墙允许 RTP UDP 出入站（若限制端口可在高级设置指定范围）。")}
-              </div>
-              <div>
-                <strong>{t("主动去电：")}</strong>
-                {t("在 Linphone 里给账号 B 发送手机号（多卡可发“设备名 手机号”，发送“设备”可查列表），VoCat 会自动拨号并回呼你手机；或直接呼叫账号 B 后按拨号盘输入“号码#”完成二次拨号。")}
-              </div>
+              {isServer ? (
+                <>
+                  <div>
+                    <strong>{t("使用提示：")}</strong>
+                    {t("在手机 SIP App（Linphone / Groundwire / Zoiper）新建第三方 SIP 账号：服务器填本机 IP/域名与上方端口（推荐 TCP 或 UDP），用户名与密码填上方配置的账号密码即可注册。")}
+                  </div>
+                  <div>
+                    <strong>{t("直接拨号：")}</strong>
+                    {t("注册成功后，直接在手机 SIP App 拨号盘输入对方手机号即可呼出；多卡设备可用「*1*手机号」「*2*手机号」指定第 N 张卡呼出。")}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <strong>{t("使用提示：")}</strong>
+                    {t("准备两个免费 sip.linphone.org 账号，账号 A 登录 iOS Linphone，账号 B 填入上方配置。请在 iOS Linphone 设置中将「媒体加密」设为「无」或「可选」（SRTP 非强制），并确保宿主机防火墙允许 RTP UDP 出入站（若限制端口可在高级设置指定范围）。")}
+                  </div>
+                  <div>
+                    <strong>{t("主动去电：")}</strong>
+                    {t("在 Linphone 里给账号 B 发送手机号（多卡可发“设备名 手机号”，发送“设备”可查列表），VoCat 会自动拨号并回呼你手机；或直接呼叫账号 B 后按拨号盘输入“号码#”完成二次拨号。")}
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>

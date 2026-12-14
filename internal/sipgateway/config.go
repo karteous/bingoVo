@@ -19,9 +19,13 @@ const (
 
 	DefaultServer          = "sip.linphone.org"
 	DefaultPort            = 5061
+	DefaultServerPort      = 5060
 	DefaultTransport       = "tls"
 	DefaultNetwork         = "ipv6"
 	DefaultRegisterExpires = 300
+
+	ModeClient = "client"
+	ModeServer = "server"
 )
 
 // Config holds the persistent SIP gateway client settings.
@@ -29,6 +33,8 @@ const (
 // and is intentionally omitted from JSON serialization.
 type Config struct {
 	Enabled            bool     `json:"enabled"`
+	Mode               string   `json:"mode"` // client, server
+	ListenAddress      string   `json:"listen_address"`
 	Server             string   `json:"server"`
 	Port               int      `json:"port"`
 	Transport          string   `json:"transport"`
@@ -74,6 +80,7 @@ type Status struct {
 func DefaultConfig() Config {
 	return Config{
 		Enabled:         false,
+		Mode:            ModeClient,
 		Server:          DefaultServer,
 		Port:            DefaultPort,
 		Transport:       DefaultTransport,
@@ -86,17 +93,36 @@ func DefaultConfig() Config {
 
 // NormalizeAndValidate normalizes fields, fills defaults, and validates constraints.
 func NormalizeAndValidate(cfg Config) (Config, error) {
+	cfg.Mode = strings.ToLower(strings.TrimSpace(cfg.Mode))
+	if cfg.Mode == "" {
+		cfg.Mode = ModeClient
+	}
+	switch cfg.Mode {
+	case ModeClient, ModeServer:
+	default:
+		return cfg, fmt.Errorf("unsupported SIP gateway mode %q", cfg.Mode)
+	}
+
+	cfg.ListenAddress = strings.TrimSpace(cfg.ListenAddress)
+	if cfg.ListenAddress != "" && net.ParseIP(cfg.ListenAddress) == nil {
+		return cfg, errors.New("SIP listen address must be a valid IPv4 or IPv6 address")
+	}
+
 	cfg.Server = strings.TrimSpace(cfg.Server)
-	if cfg.Server == "" {
+	if cfg.Mode == ModeClient && cfg.Server == "" {
 		cfg.Server = DefaultServer
 	}
-	if strings.ContainsAny(cfg.Server, "\r\n\t /@") {
+	if cfg.Server != "" && strings.ContainsAny(cfg.Server, "\r\n\t /@") {
 		return cfg, errors.New("SIP server address is invalid")
 	}
 
 	cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
 	if cfg.Transport == "" {
-		cfg.Transport = DefaultTransport
+		if cfg.Mode == ModeServer {
+			cfg.Transport = "udp"
+		} else {
+			cfg.Transport = DefaultTransport
+		}
 	}
 	switch cfg.Transport {
 	case "tls", "tcp", "udp":
@@ -105,7 +131,9 @@ func NormalizeAndValidate(cfg Config) (Config, error) {
 	}
 
 	if cfg.Port == 0 {
-		if cfg.Transport == "tls" {
+		if cfg.Mode == ModeServer {
+			cfg.Port = DefaultServerPort
+		} else if cfg.Transport == "tls" {
 			cfg.Port = 5061
 		} else {
 			cfg.Port = 5060
@@ -117,7 +145,11 @@ func NormalizeAndValidate(cfg Config) (Config, error) {
 
 	cfg.Network = strings.ToLower(strings.TrimSpace(cfg.Network))
 	if cfg.Network == "" {
-		cfg.Network = DefaultNetwork
+		if cfg.Mode == ModeServer {
+			cfg.Network = "auto"
+		} else {
+			cfg.Network = DefaultNetwork
+		}
 	}
 	switch cfg.Network {
 	case "auto", "ipv6", "ipv4":
@@ -127,7 +159,11 @@ func NormalizeAndValidate(cfg Config) (Config, error) {
 
 	cfg.Domain = strings.TrimSpace(cfg.Domain)
 	if cfg.Domain == "" {
-		cfg.Domain = cfg.Server
+		if cfg.Mode == ModeServer {
+			cfg.Domain = "vocat"
+		} else {
+			cfg.Domain = cfg.Server
+		}
 	}
 	if strings.ContainsAny(cfg.Domain, "\r\n\t /@") {
 		return cfg, errors.New("SIP domain is invalid")
@@ -173,13 +209,13 @@ func NormalizeAndValidate(cfg Config) (Config, error) {
 	}
 
 	if cfg.Enabled {
-		if cfg.Server == "" {
+		if cfg.Mode == ModeClient && cfg.Server == "" {
 			return cfg, errors.New("SIP server is required when gateway is enabled")
 		}
 		if cfg.Username == "" {
 			return cfg, errors.New("SIP username is required when gateway is enabled")
 		}
-		if cfg.TargetURI == "" {
+		if cfg.Mode == ModeClient && cfg.TargetURI == "" {
 			return cfg, errors.New("target SIP URI is required when gateway is enabled")
 		}
 	}
@@ -238,6 +274,11 @@ func normalizeSIPTarget(raw, defaultDomain string) string {
 		v = v[:semi]
 	}
 	return strings.TrimSpace(v)
+}
+
+// IsServerMode reports whether the gateway runs as an embedded SIP registrar/server.
+func (c Config) IsServerMode() bool {
+	return strings.EqualFold(c.Mode, ModeServer)
 }
 
 // EffectiveAuthUsername returns AuthUsername when set, otherwise Username.

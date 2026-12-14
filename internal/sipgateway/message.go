@@ -180,24 +180,21 @@ func parseSIPPacket(data []byte) (*sipMessage, error) {
 		return nil, io.EOF
 	}
 	sep := bytes.Index(trimmed, []byte("\r\n\r\n"))
-	headerEnd := sep
 	bodyStart := sep + 4
 	if sep < 0 {
 		sep = bytes.Index(trimmed, []byte("\n\n"))
-		headerEnd = sep
 		bodyStart = sep + 2
 	}
 	if sep < 0 {
 		// Append empty line so bufio reader terminates cleanly.
 		return readSIPMessage(bufio.NewReader(bytes.NewReader(append(append([]byte(nil), trimmed...), "\r\n\r\n"...))))
 	}
-	head := append(append([]byte(nil), trimmed[:headerEnd]...), "\r\n\r\n"...)
-	br := bufio.NewReader(bytes.NewReader(head))
+	br := bufio.NewReader(bytes.NewReader(trimmed))
 	msg, err := readSIPMessage(br)
 	if err != nil {
 		return nil, err
 	}
-	if bodyStart < len(trimmed) {
+	if len(msg.Body) == 0 && msg.value("Content-Length") == "" && bodyStart < len(trimmed) {
 		msg.Body = append([]byte(nil), trimmed[bodyStart:]...)
 	}
 	return msg, nil

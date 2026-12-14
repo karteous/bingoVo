@@ -3,6 +3,7 @@ package sipgateway
 import (
 	"crypto/md5"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -205,4 +206,88 @@ func buildDigestAuthorizationHeader(ch digestChallenge, username, password, meth
 
 func escapeQuoted(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s)
+}
+
+func buildDigestChallengeHeader(realm, nonce string) string {
+	return fmt.Sprintf(`WWW-Authenticate: Digest realm="%s", nonce="%s", algorithm=MD5, qop="auth"`,
+		escapeQuoted(realm), escapeQuoted(nonce))
+}
+
+func verifyDigestAuthorization(
+	req *sipMessage,
+	expectedUser, password, expectedRealm string,
+	validNonce func(string) bool,
+) bool {
+	if req == nil || expectedUser == "" || password == "" {
+		return false
+	}
+	var authValues []string
+	authValues = append(authValues, req.values("Authorization")...)
+	authValues = append(authValues, req.values("Proxy-Authorization")...)
+
+	for _, raw := range authValues {
+		scheme, params, ok := strings.Cut(strings.TrimSpace(raw), " ")
+		if !ok || !strings.EqualFold(scheme, "Digest") {
+			continue
+		}
+		d, err := parseAuthDirectives(params)
+		if err != nil {
+			continue
+		}
+		if d["username"] != expectedUser {
+			continue
+		}
+		if expectedRealm != "" && d["realm"] != "" && d["realm"] != expectedRealm {
+			continue
+		}
+		nonce := d["nonce"]
+		if nonce == "" || (validNonce != nil && !validNonce(nonce)) {
+			continue
+		}
+		uri := d["uri"]
+		if uri == "" {
+			uri = req.URI
+		}
+		algUpper := strings.ToUpper(d["algorithm"])
+		var newHash func() hash.Hash
+		switch algUpper {
+		case "", "MD5", "MD5-SESS":
+			newHash = md5.New
+		case "SHA-256", "SHA-256-SESS":
+			newHash = sha256.New
+		default:
+			continue
+		}
+		hashHex := func(data string) string {
+			h := newHash()
+			_, _ = h.Write([]byte(data))
+			return hex.EncodeToString(h.Sum(nil))
+		}
+
+		realm := d["realm"]
+		if realm == "" {
+			realm = expectedRealm
+		}
+		ha1 := hashHex(expectedUser + ":" + realm + ":" + password)
+		if strings.HasSuffix(algUpper, "-SESS") {
+			ha1 = hashHex(ha1 + ":" + nonce + ":" + d["cnonce"])
+		}
+		ha2 := hashHex(strings.ToUpper(req.Method) + ":" + uri)
+
+		var expectedResp string
+		qop := strings.ToLower(strings.TrimSpace(d["qop"]))
+		if qop == "auth" {
+			expectedResp = hashHex(ha1 + ":" + nonce + ":" + d["nc"] + ":" + d["cnonce"] + ":auth:" + ha2)
+		} else if qop == "" {
+			expectedResp = hashHex(ha1 + ":" + nonce + ":" + ha2)
+		} else {
+			continue
+		}
+
+		gotResp := strings.ToLower(strings.TrimSpace(d["response"]))
+		if subtle.ConstantTimeCompare([]byte(gotResp), []byte(expectedResp)) == 1 {
+			return true
+		}
+	}
+	return false
 }

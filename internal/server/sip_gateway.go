@@ -53,6 +53,8 @@ func (s *Server) handleSIPGatewaySettings(w http.ResponseWriter, r *http.Request
 	case http.MethodPut:
 		var request struct {
 			Enabled            *bool    `json:"enabled"`
+			Mode               string   `json:"mode"`
+			ListenAddress      string   `json:"listen_address"`
 			Server             string   `json:"server"`
 			Port               int      `json:"port"`
 			Transport          string   `json:"transport"`
@@ -102,6 +104,8 @@ func (s *Server) handleSIPGatewaySettings(w http.ResponseWriter, r *http.Request
 
 		cfg := sipgateway.Config{
 			Enabled:            enabled,
+			Mode:               request.Mode,
+			ListenAddress:      request.ListenAddress,
 			Server:             request.Server,
 			Port:               request.Port,
 			Transport:          request.Transport,
@@ -155,6 +159,8 @@ func sipGatewaySettingsPayload(cfg sipgateway.Config, hasPassword bool, status s
 	return map[string]any{
 		"config": map[string]any{
 			"enabled":              cfg.Enabled,
+			"mode":                 cfg.Mode,
+			"listen_address":       cfg.ListenAddress,
 			"server":               cfg.Server,
 			"port":                 cfg.Port,
 			"transport":            cfg.Transport,
