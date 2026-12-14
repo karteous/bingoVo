@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1.7
+
+FROM alpine:3.20
+ARG TARGETARCH
+
+RUN apk add --no-cache ca-certificates ccid iproute2 nftables pcsc-lite qmi-utils tzdata && \
+    addgroup -S -g 1000 vocat && \
+    adduser -S -D -H -u 1000 -G vocat vocat && \
+    mkdir -p /opt/vocat/bin /opt/vocat/data && \
+    chown -R vocat:vocat /opt/vocat && \
+    ln -s /opt/vocat/bin/vocat /usr/local/bin/vocat
+
+COPY --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/vocat-entrypoint
+COPY --chmod=0755 dist/vocat-linux-${TARGETARCH} /opt/vocat/bin/vocat
+
+USER root
+VOLUME ["/opt/vocat/data"]
+EXPOSE 7575
+ENV VOCAT_ADDR=0.0.0.0:7575 \
+    VOCAT_DATABASE_PATH=/opt/vocat/data/vocat.db
+
+ENTRYPOINT ["/usr/local/bin/vocat-entrypoint"]

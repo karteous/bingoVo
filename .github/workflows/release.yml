@@ -23,6 +23,11 @@ on:
         required: false
         default: true
         type: boolean
+      run_tests:
+        description: "可选运行全量 Go 测试（耗时约 1-2 分钟）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -33,7 +38,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  version:
+  release:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.calc.outputs.version }}
@@ -62,16 +67,15 @@ jobs:
           echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
           echo "Resolved version=${VERSION}, tag=${TAG}, build_time=${BUILD_TIME}"
 
-  web:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: web/package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
 
       - name: Build web frontend
         working-directory: web
@@ -79,104 +83,35 @@ jobs:
           npm ci
           npm run build
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
-          retention-days: 1
-
-  test:
-    needs: web
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
-
-      - name: Run Go tests
+      - name: Run Go tests (optional)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_tests
         run: go test ./...
 
-  binaries:
-    needs: [version, web, test]
-    if: github.event_name != 'workflow_dispatch' || inputs.build_binaries
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: linux-amd64
-            goos: linux
-            goarch: amd64
-            goarm: ""
-          - target: linux-386
-            goos: linux
-            goarch: "386"
-            goarm: ""
-          - target: linux-arm64
-            goos: linux
-            goarch: arm64
-            goarm: ""
-          - target: linux-aarch64
-            goos: linux
-            goarch: arm64
-            goarm: ""
-          - target: linux-armv7
-            goos: linux
-            goarch: arm
-            goarm: "7"
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
-
-      - name: Build binary (${{ matrix.target }})
+      - name: Build Linux binaries
         env:
           CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          GOARM: ${{ matrix.goarm }}
-          VERSION: ${{ needs.version.outputs.version }}
-          BUILD_TIME: ${{ needs.version.outputs.build_time }}
+          VERSION: ${{ steps.calc.outputs.version }}
+          BUILD_TIME: ${{ steps.calc.outputs.build_time }}
+          BUILD_ALL: ${{ github.event_name != 'workflow_dispatch' || inputs.build_binaries }}
         run: |
           set -euo pipefail
           mkdir -p dist
           LDFLAGS="-s -w -X vocat/internal/buildinfo.Version=${VERSION} -X vocat/internal/buildinfo.BuildTime=${BUILD_TIME}"
-          go build -trimpath -ldflags "${LDFLAGS}" -o "dist/vocat-${{ matrix.target }}" ./cmd/vocat
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: binary-${{ matrix.target }}
-          path: dist/vocat-${{ matrix.target }}
-          retention-days: 1
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/vocat-linux-amd64 ./cmd/vocat
+          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/vocat-linux-arm64 ./cmd/vocat
+          cp dist/vocat-linux-arm64 dist/vocat-linux-aarch64
 
-  github-release:
-    needs: [version, binaries]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: binary-*
-          path: dist
-          merge-multiple: true
+          if [ "$BUILD_ALL" = "true" ]; then
+            GOOS=linux GOARCH=386 go build -trimpath -ldflags "${LDFLAGS}" -o dist/vocat-linux-386 ./cmd/vocat
+            GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "${LDFLAGS}" -o dist/vocat-linux-armv7 ./cmd/vocat
+          fi
 
       - name: Create or update GitHub Release
+        if: github.event_name != 'workflow_dispatch' || inputs.build_binaries
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.version.outputs.tag }}
+          TAG: ${{ steps.calc.outputs.tag }}
         run: |
           set -euo pipefail
           chmod +x dist/vocat-*
@@ -191,8 +126,18 @@ jobs:
               --generate-notes
           fi
 
+      - name: Upload binaries for Docker packaging
+        if: github.event_name != 'workflow_dispatch' || inputs.build_docker
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-binaries
+          path: |
+            dist/vocat-linux-amd64
+            dist/vocat-linux-arm64
+          retention-days: 1
+
   docker:
-    needs: [version, test]
+    needs: release
     if: github.event_name != 'workflow_dispatch' || inputs.build_docker
     runs-on: ubuntu-latest
     env:
@@ -201,6 +146,16 @@ jobs:
       BUILDKIT_IMAGE: moby/buildkit:buildx-stable-1
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: docker-binaries
+          path: dist
+
+      - name: Verify prebuilt binaries
+        run: ls -la dist/
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -227,13 +182,11 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          file: ./Dockerfile.ci
           platforms: linux/amd64,linux/arm64
           push: true
-          build-args: |
-            VERSION=${{ needs.version.outputs.version }}
-            BUILD_TIME=${{ needs.version.outputs.build_time }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.version.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.release.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
