@@ -129,6 +129,9 @@ func (s *rtpSession) LocalPort() int {
 }
 
 func (s *rtpSession) DTMF() <-chan byte {
+	if s == nil {
+		return nil
+	}
 	return s.dtmfCh
 }
 

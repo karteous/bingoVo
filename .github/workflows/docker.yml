@@ -1,20 +1,12 @@
 name: docker
 
 on:
-  workflow_call:
-    inputs:
-      version:
-        description: "Image version tag"
-        required: false
-        type: string
-        default: ""
+  push:
+    branches:
+      - bingoVo
+    tags:
+      - "v*"
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Optional image version tag (defaults to latest v* release or 0.0.0-docker)"
-        required: false
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -87,22 +79,14 @@ jobs:
         id: repo
         run: echo "name=$(echo 'karteous/bingoVo' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
-      - name: Derive version from input or latest tag
+      - name: Derive version from tag
         id: version
         run: |
-          INPUT_VER="${{ inputs.version }}"
-          INPUT_VER="${INPUT_VER#v}"
-          if [ -n "$INPUT_VER" ]; then
-            VERSION="$INPUT_VER"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            LATEST_TAG="$(git ls-remote --tags origin 'v*' | awk -F'/' '{print $NF}' | sed 's/\^{}//' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
-            if [ -n "$LATEST_TAG" ]; then
-              VERSION="${LATEST_TAG#v}"
-            else
-              VERSION="0.0.0-docker"
-            fi
+            echo "version=0.0.0-dev" >> "$GITHUB_OUTPUT"
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "build_time=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU

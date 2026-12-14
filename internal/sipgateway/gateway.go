@@ -2621,6 +2621,7 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 	}()
 
 	// Forward RFC 4733 DTMF to modem/VoWiFi.
+	dtmfCh := rtp.DTMF()
 	go func() {
 		for {
 			select {
@@ -2628,7 +2629,7 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 				return
 			case <-bc.doneCh:
 				return
-			case digit := <-bc.rtp.DTMF():
+			case digit := <-dtmfCh:
 				dtmfCtx, dtmfCancel := context.WithTimeout(context.Background(), 3*time.Second)
 				_ = bc.gateway.backend.SendDTMF(dtmfCtx, bc.info.DeviceID, bc.info.Transport, bc.callID, digit)
 				dtmfCancel()
@@ -2672,7 +2673,7 @@ func (bc *bridgeCall) bridgeMediaLoop(direction string) {
 	errMu.Lock()
 	dlErr, ulErr := downlinkErr, uplinkErr
 	errMu.Unlock()
-	rawRx, srtpFail, ptMismatch := bc.rtp.rxDiagnostics()
+	rawRx, srtpFail, ptMismatch := rtp.rxDiagnostics()
 	bc.gateway.logger.Info("SIP bridge media ended",
 		"call_id", bc.sipCallID,
 		"direction", direction,

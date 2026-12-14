@@ -673,7 +673,6 @@ func (s *sipServer) handleRegister(
 	s.activeMu.Unlock()
 
 	s.gateway.setServerSession(authedUser, sess)
-	s.gateway.notifyClientRegistered(sess)
 	s.syncServerStatus()
 	s.gateway.logger.Info("SIP client registered", "username", authedUser, "device_id", boundDeviceID, "remote", remoteDisplay, "contact", contactURI, "expires", expires)
 
@@ -681,6 +680,7 @@ func (s *sipServer) handleRegister(
 		fmt.Sprintf("Contact: <%s>;expires=%d", contactURI, expires),
 		fmt.Sprintf("Expires: %d", expires),
 	}, nil)
+	s.gateway.notifyClientRegistered(sess)
 	return sess
 }
 
