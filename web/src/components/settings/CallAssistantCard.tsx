@@ -139,14 +139,24 @@ export function CallAssistantCard({
   const [testing, setTesting] = useState(false);
   const [previewing, setPreviewing] = useState(false);
   const [playingPreview, setPlayingPreview] = useState(false);
-  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewCtxRef = useRef<AudioContext | null>(null);
+  const previewSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const stopPreview = useCallback(() => {
-    if (previewAudioRef.current) {
-      previewAudioRef.current.pause();
-      previewAudioRef.current.src = "";
-      previewAudioRef.current = null;
+    if (previewSourceRef.current) {
+      previewSourceRef.current.onended = null;
+      try {
+        previewSourceRef.current.stop();
+      } catch {
+        /* ignore already stopped source */
+      }
+      previewSourceRef.current.disconnect();
+      previewSourceRef.current = null;
+    }
+    if (previewCtxRef.current) {
+      void previewCtxRef.current.close().catch(() => {});
+      previewCtxRef.current = null;
     }
     setPlayingPreview(false);
   }, []);
@@ -247,27 +257,44 @@ export function CallAssistantCard({
     stopPreview();
     setPreviewing(true);
     try {
+      // 在点击回调同步上下文内创建并解锁 AudioContext，绕开 CSP media-src 对 data: URI 的限制与浏览器自动播放拦截
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      void ctx.resume().catch(() => {});
+      previewCtxRef.current = ctx;
+
       const r = await api<{ audioBase64: string; mimeType: string }>("/settings/assistant/preview", {
         method: "POST",
         body: payload(),
       });
-      const audio = new Audio(`data:${r.mimeType || "audio/wav"};base64,${r.audioBase64}`);
-      previewAudioRef.current = audio;
-      audio.onended = () => {
-        if (previewAudioRef.current === audio) {
-          previewAudioRef.current = null;
+      if (previewCtxRef.current !== ctx) {
+        return;
+      }
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+      const bin = atob(r.audioBase64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+      if (previewCtxRef.current !== ctx) {
+        return;
+      }
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(ctx.destination);
+      previewSourceRef.current = source;
+      source.onended = () => {
+        if (previewSourceRef.current === source) {
+          stopPreview();
         }
-        setPlayingPreview(false);
-      };
-      audio.onerror = () => {
-        if (previewAudioRef.current === audio) {
-          previewAudioRef.current = null;
-        }
-        setPlayingPreview(false);
-        message.error(t("音频播放失败"));
       };
       setPlayingPreview(true);
-      await audio.play();
+      source.start();
     } catch (e) {
       stopPreview();
       message.error(apiMessage(e));
@@ -342,12 +369,12 @@ export function CallAssistantCard({
                   size="default"
                   variant="default"
                   loading={previewing}
+                  icon={playingPreview ? <StopRegular /> : <PlayRegular />}
                   onClick={() => void onPreviewVoice()}
                   title={playingPreview ? t("停止试听") : t("试听当前声音与开场白")}
                   className="shrink-0"
                 >
-                  {playingPreview ? <StopRegular className="text-sm" /> : <PlayRegular className="text-sm" />}
-                  <span>{playingPreview ? t("停止") : t("试听")}</span>
+                  {playingPreview ? t("停止") : t("试听")}
                 </Button>
               </div>
             </div>
