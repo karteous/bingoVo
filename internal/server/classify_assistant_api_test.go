@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"vocat/internal/phonebook"
 	"vocat/internal/store"
 )
 
@@ -287,30 +288,11 @@ func TestCellularClockLockedUplink(t *testing.T) {
 	sess.Play(pcm)
 	sess.EndSpeech()
 
-	// Run only the cellular media loop (mirroring start() without dialing external LLM)
+	// Run the real cellular media loop without dialing external LLM.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sess.wg.Add(1)
-	go func() {
-		defer sess.wg.Done()
-		primeSilence := make([]int16, 320)
-		for range 2 {
-			_ = sess.media.WritePCM(primeSilence)
-		}
-		shaper := newUplinkShaper(sess, 0.65)
-		for {
-			samples, err := sess.media.ReadPCM(ctx)
-			if err != nil {
-				sess.stopOnly()
-				return
-			}
-			sess.pushCallerFrames(samples)
-			toWrite := shaper.next(len(samples))
-			if err := sess.media.WritePCM(toWrite); err != nil {
-				return
-			}
-		}
-	}()
+	go sess.runCellularMediaLoop(ctx, cancel)
 
 	<-sess.done
 	sess.wg.Wait()
@@ -329,6 +311,87 @@ func TestCellularClockLockedUplink(t *testing.T) {
 	// Check gain scaling (0.65 * 10000 = 6500) on non-faded tail sample of write[2]
 	if got := media.writes[2][319]; got != 6500 {
 		t.Fatalf("expected attenuated sample 6500, got %d", got)
+	}
+}
+
+type stallingCellularMedia struct {
+	mu     sync.Mutex
+	writes [][]int16
+}
+
+func (f *stallingCellularMedia) ReadPCM(ctx context.Context) ([]int16, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(250 * time.Millisecond):
+		return nil, io.EOF
+	}
+}
+
+func (f *stallingCellularMedia) WritePCM(samples []int16) error {
+	f.mu.Lock()
+	cp := append([]int16(nil), samples...)
+	f.writes = append(f.writes, cp)
+	f.mu.Unlock()
+	return nil
+}
+
+func TestCellularMediaLoopFallbackWhenReadStalls(t *testing.T) {
+	media := &stallingCellularMedia{}
+	sess := newAssistantCallSession(nil, "dev1", "dev1", 0, "10086", "cellular", media, nil, nil, nil)
+
+	pcm := make([]byte, 640)
+	for i := range 320 {
+		pcm[i*2] = 0x10
+		pcm[i*2+1] = 0x27 // 10000
+	}
+	sess.Play(pcm)
+	sess.EndSpeech()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sess.wg.Add(1)
+	go sess.runCellularMediaLoop(ctx, cancel)
+
+	<-sess.done
+	sess.wg.Wait()
+
+	media.mu.Lock()
+	defer media.mu.Unlock()
+	// 2 prime writes + at least 2 fallback writes while ReadPCM stalls for 250ms
+	if len(media.writes) < 4 {
+		t.Fatalf("expected >= 4 writes during 250ms ReadPCM stall, got %d", len(media.writes))
+	}
+	if got := media.writes[2][319]; got != 6500 {
+		t.Fatalf("expected attenuated fallback sample 6500, got %d", got)
+	}
+}
+
+func TestFormatYakPeerDisplay(t *testing.T) {
+	gotCall := formatYakCallerDisplay("95588")
+	if !strings.Contains(gotCall, "中国工商银行") || !strings.Contains(gotCall, "(95588)") {
+		t.Fatalf("formatYakCallerDisplay(95588) = %q, want 中国工商银行 and (95588)", gotCall)
+	}
+
+	gotSMS := formatYakSMSSenderDisplay("106834409230001", "【腾讯】您的验证码是1234")
+	if gotSMS != "腾讯 (106834409230001)" {
+		t.Fatalf("formatYakSMSSenderDisplay = %q, want %q", gotSMS, "腾讯 (106834409230001)")
+	}
+
+	gotHarass := formatPeerDisplayForYak("02112345678", phonebook.Info{
+		Risk:    "harass",
+		Verdict: "骚扰电话（房产中介）",
+		Tag:     "上海 · 固话",
+	}, true)
+	if gotHarass != "骚扰电话（房产中介） (02112345678)" {
+		t.Fatalf("formatPeerDisplayForYak harass = %q", gotHarass)
+	}
+
+	gotRegion := formatPeerDisplayForYak("13106685767", phonebook.Info{
+		Tag: "广东 佛山 · 中国联通",
+	}, true)
+	if gotRegion != "广东 佛山 · 中国联通 (13106685767)" {
+		t.Fatalf("formatPeerDisplayForYak region = %q", gotRegion)
 	}
 }
 

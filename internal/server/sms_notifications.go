@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"vocat/internal/phonebook"
 	"vocat/internal/sipgateway"
 	"vocat/internal/smsdecode"
 	"vocat/internal/store"
@@ -185,14 +186,24 @@ func (s *Server) deliverSIPGatewaySMSOnce(ctx context.Context, state *smsNotific
 		}
 		notification := s.newSMSNotification(ctx, msg)
 		s.sipGateway.HandleIncomingSMS(sipgateway.IncomingSMS{
-			DeviceID:    notification.DeviceID,
-			DeviceLabel: notification.DeviceLabel,
-			Sender:      msg.Peer,
-			Body:        notification.Content,
-			Timestamp:   msg.Timestamp,
+			DeviceID:      notification.DeviceID,
+			DeviceLabel:   notification.DeviceLabel,
+			Sender:        msg.Peer,
+			SenderDisplay: formatYakSMSSenderDisplay(msg.Peer, notification.Content),
+			Body:          notification.Content,
+			Timestamp:     msg.Timestamp,
 		})
 		state.id = msg.ID
 	}
+}
+
+func formatYakSMSSenderDisplay(sender, body string) string {
+	sender = strings.TrimSpace(sender)
+	if sender == "" {
+		return ""
+	}
+	info, ok := phonebook.LookupSMS(sender, body)
+	return formatPeerDisplayForYak(sender, info, ok)
 }
 
 // smsNotificationCursor is the per-channel dispatcher state carried across

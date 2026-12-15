@@ -29,6 +29,22 @@ type CellularCallMediaController interface {
 	OpenCellularCallMedia(ctx context.Context, id string) (device.CallMediaSession, error)
 }
 
+// CellularCallAudioPreparer pre-configures cellular USB PCM audio before ATA/ATD.
+type CellularCallAudioPreparer interface {
+	PrepareCellularCallAudio(ctx context.Context, id string)
+}
+
+func (s *Server) prepareCellularCallAudio(ctx context.Context, physicalID string) {
+	if s == nil || s.devices == nil || strings.TrimSpace(physicalID) == "" {
+		return
+	}
+	if preparer, ok := s.devices.(CellularCallAudioPreparer); ok {
+		preparer.PrepareCellularCallAudio(ctx, physicalID)
+		return
+	}
+	_, _ = s.devices.ExecuteAT(ctx, physicalID, "AT+QPCMV=1,0")
+}
+
 // handleCallMedia upgrades an authenticated same-origin request to a binary
 // PCM bridge. Each WebSocket message contains little-endian signed 16-bit,
 // 8 kHz, mono samples.

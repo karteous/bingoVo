@@ -110,6 +110,36 @@ var (
 	activeCallMedia   = map[string]*cellularCallMedia{}
 )
 
+// PrepareCellularCallAudio pre-configures Quectel USB audio settings and
+// enables AT+QPCMV=1,0 before ATA/ATD establishes a call. Quectel EC20
+// requires QPCMV to be active prior to call connect so VoLTE/cellular DSP
+// downlink routes cleanly to the USB NMEA port instead of emitting silence.
+func (manager *Manager) PrepareCellularCallAudio(ctx context.Context, id string) {
+	if manager == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	state, err := manager.lookup(id)
+	if err != nil {
+		return
+	}
+	candidate := manager.candidateFor(state)
+	if candidate.HardwareKind == "pcsc" || modem.ChipsetForCandidate(candidate) == modem.ChipsetZXIC || findNMEAPortPath(candidate) == "" {
+		return
+	}
+	configureCellularUSBAudio(ctx, func(execCtx context.Context, cmd string) error {
+		_, err := manager.ExecuteAT(execCtx, id, cmd)
+		return err
+	})
+	if resp, qErr := manager.ExecuteAT(ctx, id, "AT+QPCMV?"); qErr == nil &&
+		strings.Contains(strings.ToUpper(resp.Text()), "+QPCMV: 1,0") {
+		return
+	}
+	_, _ = manager.ExecuteAT(ctx, id, "AT+QPCMV=1,0")
+}
+
 // OpenCellularCallMedia enables Quectel USB NMEA PCM audio (AT+QPCMV=1,0) and
 // opens the device's NMEA serial port for bidirectional 8 kHz 16-bit LE PCM.
 func (manager *Manager) OpenCellularCallMedia(ctx context.Context, id string) (CallMediaSession, error) {
@@ -143,14 +173,14 @@ func (manager *Manager) OpenCellularCallMedia(ctx context.Context, id string) (C
 		qpcMVEnabled = true
 	}
 	if !qpcMVEnabled {
+		configureCellularUSBAudio(ctx, func(execCtx context.Context, cmd string) error {
+			_, err := manager.ExecuteAT(execCtx, id, cmd)
+			return err
+		})
 		if _, err := manager.ExecuteAT(ctx, id, "AT+QPCMV=1,0"); err != nil {
 			return nil, fmt.Errorf("enable USB NMEA PCM audio (AT+QPCMV=1,0): %w", err)
 		}
 	}
-	configureCellularUSBAudio(ctx, func(execCtx context.Context, cmd string) error {
-		_, err := manager.ExecuteAT(execCtx, id, cmd)
-		return err
-	})
 
 	port, err := serial.Open(nmeaPath, &serial.Mode{
 		BaudRate: 115200,

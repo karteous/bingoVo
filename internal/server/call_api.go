@@ -206,7 +206,7 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 	if action == "dial" || action == "answer" {
 		// Pre-enable Quectel USB NMEA PCM audio before establishing the call;
 		// ignore errors on modems that do not implement AT+QPCMV.
-		_, _ = s.devices.ExecuteAT(operationContext, physicalID, "AT+QPCMV=1,0")
+		s.prepareCellularCallAudio(operationContext, physicalID)
 	}
 	if action == "hangup" {
 		response, err = s.devices.ExecuteAT(operationContext, physicalID, "AT+CHUP")

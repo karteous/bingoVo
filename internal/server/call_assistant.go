@@ -867,6 +867,7 @@ func (m *callAssistantManager) pickup(ctx context.Context, p *pendingAssistantCa
 			return errors.New("设备不支持语音通道")
 		}
 		opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		m.s.prepareCellularCallAudio(opCtx, physicalID)
 		resp, err := m.s.devices.ExecuteAT(opCtx, physicalID, "ATA")
 		cancel()
 		if err != nil {
@@ -1387,51 +1388,9 @@ func (c *assistantCallSession) start() {
 		}()
 	} else {
 		// 基站直连（USB NMEA PCM）：由模组 ReadPCM 硬件时钟锁相驱动同步读写，
-		// 避免宿主机定时器与模组 8 kHz 晶振漂移引起周期性缓冲欠载/电流声。
+		// 并在 ReadPCM 阻塞超过 120ms 时触发 40ms 补帧兜底，避免上行停摆或饿死。
 		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			defer cancel()
-			// 开局预写 2 帧 40ms 静音，激活模组双向 PCM 流并建立抗抖动水位。
-			primeSilence := make([]int16, 320)
-			for range 2 {
-				_ = c.media.WritePCM(primeSilence)
-			}
-			shaper := newUplinkShaper(c, 0.65)
-			loggedWriteErr := false
-			for {
-				select {
-				case <-c.done:
-					return
-				default:
-				}
-				samples, err := c.media.ReadPCM(ctx)
-				if err != nil {
-					c.stopOnly()
-					return
-				}
-				if c.recorder != nil {
-					c.recorder.AddDownlink(samples)
-				}
-				c.pushCallerFrames(samples)
-
-				toWrite := shaper.next(len(samples))
-				if c.recorder != nil {
-					c.recorder.AddUplink(toWrite)
-				}
-				c.broadcastListen(toWrite, samples)
-				if err := c.media.WritePCM(toWrite); err != nil {
-					if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
-						c.stopOnly()
-						return
-					}
-					if !loggedWriteErr && c.mgr != nil && c.mgr.s != nil && c.mgr.s.logger != nil {
-						loggedWriteErr = true
-						c.mgr.s.logger.Warn("assistant cellular uplink WritePCM error", "device_id", c.deviceID, "error", err)
-					}
-				}
-			}
-		}()
+		go c.runCellularMediaLoop(ctx, cancel)
 	}
 
 	// 3. Call liveness watcher: detect remote hangup even if ReadPCM blocks.
@@ -1461,6 +1420,107 @@ func (c *assistantCallSession) start() {
 		c.cleanup()
 		c.mgr.s.notifyAssistantSummary(context.Background(), c.deviceID, c.deviceLabel, c.number, summary)
 	}()
+}
+
+const (
+	cellularStallTrigger = 120 * time.Millisecond
+	cellularFallbackStep = 40 * time.Millisecond
+)
+
+func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel context.CancelFunc) {
+	defer c.wg.Done()
+	if cancel != nil {
+		defer cancel()
+	}
+	defer c.stopOnly()
+
+	rxCh := make(chan []int16, 4)
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer close(rxCh)
+		for {
+			select {
+			case <-c.done:
+				return
+			default:
+			}
+			samples, err := c.media.ReadPCM(ctx)
+			if err != nil {
+				return
+			}
+			select {
+			case rxCh <- samples:
+			case <-c.done:
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	// 开局预写 2 帧 40ms 静音，激活模组双向 PCM 流并建立抗抖动水位。
+	primeSilence := make([]int16, 320)
+	for range 2 {
+		_ = c.media.WritePCM(primeSilence)
+	}
+	shaper := newUplinkShaper(c, 0.65)
+	loggedWriteErr := false
+
+	fallback := time.NewTimer(cellularStallTrigger)
+	defer fallback.Stop()
+	resetTimer := func(d time.Duration) {
+		if !fallback.Stop() {
+			select {
+			case <-fallback.C:
+			default:
+			}
+		}
+		fallback.Reset(d)
+	}
+
+	writeFrame := func(toWrite []int16, callerSamples []int16) bool {
+		if c.recorder != nil {
+			c.recorder.AddUplink(toWrite)
+		}
+		c.broadcastListen(toWrite, callerSamples)
+		if err := c.media.WritePCM(toWrite); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
+				return false
+			}
+			if !loggedWriteErr && c.mgr != nil && c.mgr.s != nil && c.mgr.s.logger != nil {
+				loggedWriteErr = true
+				c.mgr.s.logger.Warn("assistant cellular uplink WritePCM error", "device_id", c.deviceID, "error", err)
+			}
+		}
+		return true
+	}
+
+	for {
+		select {
+		case <-c.done:
+			return
+		case samples, ok := <-rxCh:
+			if !ok {
+				return
+			}
+			resetTimer(cellularStallTrigger)
+			if c.recorder != nil {
+				c.recorder.AddDownlink(samples)
+			}
+			c.pushCallerFrames(samples)
+			toWrite := shaper.next(len(samples))
+			if !writeFrame(toWrite, samples) {
+				return
+			}
+		case <-fallback.C:
+			fallback.Reset(cellularFallbackStep)
+			toWrite := shaper.next(320)
+			if !writeFrame(toWrite, nil) {
+				return
+			}
+		}
+	}
 }
 
 func (c *assistantCallSession) isCallStillActive() bool {

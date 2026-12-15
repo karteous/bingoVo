@@ -91,6 +91,42 @@ func lookupCallPeerForNotify(number string) (phonebook.Info, bool) {
 	return phonebook.Lookup(number)
 }
 
+func formatYakCallerDisplay(caller string) string {
+	caller = strings.TrimSpace(caller)
+	if caller == "" || caller == "未知号码" {
+		return ""
+	}
+	info, ok := phonebook.Lookup(caller)
+	if phonebook.OnlineEnabled() && (!ok || info.Source != "yellowpages") {
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		onlineInfo, onlineOK := phonebook.LookupOnline(ctx, caller, false)
+		cancel()
+		if onlineOK {
+			info, ok = onlineInfo, true
+		}
+	}
+	return formatPeerDisplayForYak(caller, info, ok)
+}
+
+func formatPeerDisplayForYak(peer string, info phonebook.Info, ok bool) string {
+	if !ok {
+		return ""
+	}
+	if name := strings.TrimSpace(info.Name); name != "" {
+		if name == peer {
+			return ""
+		}
+		return fmt.Sprintf("%s (%s)", name, peer)
+	}
+	if (info.Risk == "harass" || info.Risk == "courier") && strings.TrimSpace(info.Verdict) != "" {
+		return fmt.Sprintf("%s (%s)", strings.TrimSpace(info.Verdict), peer)
+	}
+	if label := firstNonEmpty(strings.TrimSpace(info.Tag), strings.TrimSpace(info.Region)); label != "" && label != peer {
+		return fmt.Sprintf("%s (%s)", label, peer)
+	}
+	return ""
+}
+
 func shouldSuppressDuplicateCall(key string, now time.Time, window time.Duration) bool {
 	callDeduplicationMu.Lock()
 	defer callDeduplicationMu.Unlock()
@@ -214,12 +250,13 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 			env = "cellular"
 		}
 		s.sipGateway.HandleIncomingCall(sipgateway.IncomingCall{
-			DeviceID:    notification.DeviceID,
-			DeviceLabel: notification.DeviceLabel,
-			CallID:      notification.CallID,
-			Caller:      notification.Caller,
-			Called:      notification.Called,
-			Transport:   env,
+			DeviceID:      notification.DeviceID,
+			DeviceLabel:   notification.DeviceLabel,
+			CallID:        notification.CallID,
+			Caller:        notification.Caller,
+			CallerDisplay: formatYakCallerDisplay(notification.Caller),
+			Called:        notification.Called,
+			Transport:     env,
 		})
 	}
 

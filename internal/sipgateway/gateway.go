@@ -33,12 +33,13 @@ type Recorder interface {
 
 // IncomingCall describes a cellular or VoWiFi incoming call.
 type IncomingCall struct {
-	DeviceID    string
-	DeviceLabel string
-	CallID      string
-	Caller      string
-	Called      string
-	Transport   string
+	DeviceID      string
+	DeviceLabel   string
+	CallID        string
+	Caller        string
+	CallerDisplay string
+	Called        string
+	Transport     string
 }
 
 // DeviceBrief describes a device available for outbound SIP dialing.
@@ -52,11 +53,12 @@ type DeviceBrief struct {
 
 // IncomingSMS describes an inbound cellular/VoWiFi SMS to forward to a SIP client.
 type IncomingSMS struct {
-	DeviceID    string
-	DeviceLabel string
-	Sender      string
-	Body        string
-	Timestamp   time.Time
+	DeviceID      string
+	DeviceLabel   string
+	Sender        string
+	SenderDisplay string
+	Body          string
+	Timestamp     time.Time
 }
 
 type pendingSIPMessage struct {
@@ -361,7 +363,7 @@ func (g *Gateway) HandleIncomingSMS(sms IncomingSMS) {
 	if senderUser == "" {
 		senderUser = "unknown"
 	}
-	displayName := firstNonEmpty(senderRaw, "unknown")
+	displayName := firstNonEmpty(strings.TrimSpace(sms.SenderDisplay), senderRaw, "unknown")
 	senderURI := fmt.Sprintf("sip:%s@%s", senderUser, formatURIHost(cfg.EffectiveDomain()))
 
 	go func() {
@@ -2289,7 +2291,8 @@ func (bc *bridgeCall) runIncomingBridge() {
 		}
 	}()
 
-	display := fmt.Sprintf("[%s] %s", bc.info.DeviceLabel, bc.incoming.Caller)
+	callerShown := firstNonEmpty(strings.TrimSpace(bc.incoming.CallerDisplay), bc.incoming.Caller)
+	display := fmt.Sprintf("[%s] %s", bc.info.DeviceLabel, callerShown)
 	answered, err := bc.sendSIPInviteWithWakeFallback(ctx, display, bc.incoming.Caller, display, bc.callID)
 	cancel()
 	<-ringWatchDone

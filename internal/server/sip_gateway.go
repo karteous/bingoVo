@@ -350,7 +350,7 @@ func (b *serverSIPBackend) AnswerIncoming(ctx context.Context, call sipgateway.I
 	if !present {
 		return "", nil, errors.New("physical device is not connected")
 	}
-	_, _ = b.s.devices.ExecuteAT(ctx, physicalID, "AT+QPCMV=1,0")
+	b.s.prepareCellularCallAudio(ctx, physicalID)
 	resp, err := b.s.devices.ExecuteAT(ctx, physicalID, "ATA")
 	if err != nil {
 		return "", nil, err
@@ -389,7 +389,7 @@ func (b *serverSIPBackend) DialOutbound(ctx context.Context, deviceID, number st
 	if !present {
 		return label, transport, "", nil, errors.New("physical device is not connected")
 	}
-	_, _ = b.s.devices.ExecuteAT(ctx, physicalID, "AT+QPCMV=1,0")
+	b.s.prepareCellularCallAudio(ctx, physicalID)
 	resp, err := b.s.devices.ExecuteAT(ctx, physicalID, "ATD"+number+";")
 	if err != nil {
 		return label, transport, "", nil, err
