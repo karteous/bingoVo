@@ -446,3 +446,82 @@ func TestParseSelectedCPMSUsage(t *testing.T) {
 		t.Fatal("empty CPMS response should not parse")
 	}
 }
+
+func TestManagerQuectelCTSMSAutoConfig(t *testing.T) {
+	client := &transcriptClient{
+		steps: []clientStep{
+			// First ListSMS: auto config runs once, then normal SM/ME scan.
+			{command: `AT+QCFG="ltesms/format",1`, response: okResponse()},
+			{command: `AT+QCFG="ltectcc/smsstorage",1`, response: okResponse()},
+			{command: `AT+CGSMS=2`, response: okResponse()},
+			{command: "AT+CMGF=0", response: okResponse()},
+			{command: `AT+CPMS="SM"`, response: okResponse(`+CPMS: 0,40,0,255,0,255`)},
+			{command: "AT+CMGL=4", response: okResponse()},
+			{command: `AT+CPMS="ME"`, response: okResponse(`+CPMS: 0,255,0,255,0,255`)},
+			{command: "AT+CMGL=4", response: okResponse()},
+			{command: `AT+CPMS="SM"`, response: okResponse(`+CPMS: 0,40,0,255,0,255`)},
+			// Second ListSMS: should NOT resend QCFG/CGSMS.
+			{command: "AT+CMGF=0", response: okResponse()},
+			{command: `AT+CPMS="SM"`, response: okResponse(`+CPMS: 0,40,0,255,0,255`)},
+			{command: "AT+CMGL=4", response: okResponse()},
+			{command: `AT+CPMS="ME"`, response: okResponse(`+CPMS: 0,255,0,255,0,255`)},
+			{command: "AT+CMGL=4", response: okResponse()},
+			{command: `AT+CPMS="SM"`, response: okResponse(`+CPMS: 0,40,0,255,0,255`)},
+		},
+	}
+	manager, id := newStartedTestManager(t, client)
+	state, err := manager.lookup(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.mu.Lock()
+	state.candidate.VendorID = "2c7c"
+	state.candidate.ProductID = "0125"
+	state.candidate.Product = "EC20F"
+	state.snapshot = &Snapshot{ICCID: "89860325947571820621", IMSI: "460115019358542", MNCLength: 2}
+	manager.mu.Unlock()
+
+	if _, err := manager.ListSMS(context.Background(), id); err != nil {
+		t.Fatalf("first ListSMS: %v", err)
+	}
+	if _, err := manager.ListSMS(context.Background(), id); err != nil {
+		t.Fatalf("second ListSMS: %v", err)
+	}
+	client.assertDone(t)
+}
+
+func TestManagerSendSMSRetriesCMSError350WithoutStatusReport(t *testing.T) {
+	client := &transcriptClient{
+		steps: []clientStep{
+			{command: "AT+CMGF=1", response: okResponse()},
+			{command: `AT+CSCS="GSM"`, response: okResponse()},
+			{command: "AT+CSMP=49,167,0,0", response: okResponse()},
+			{command: "AT+CSMP=17,167,0,0", response: okResponse()},
+		},
+		promptSteps: []promptClientStep{
+			{
+				command: `AT+CMGS="13106685767"`,
+				payload: "HELLO",
+				err: &modem.CommandError{
+					Command: `AT+CMGS="13106685767"`,
+					Final:   "+CMS ERROR: 350",
+				},
+			},
+			{
+				command:  `AT+CMGS="13106685767"`,
+				payload:  "HELLO",
+				response: okResponse("+CMGS: 55"),
+			},
+		},
+	}
+	manager, id := newStartedTestManager(t, client)
+
+	result, err := manager.SendSMS(context.Background(), id, "13106685767", "HELLO")
+	if err != nil {
+		t.Fatalf("SendSMS: %v", err)
+	}
+	if !result.AcceptedByModem || !result.AllPartsAccepted || result.MessageReference != 55 {
+		t.Fatalf("unexpected result: %#v", result)
+	}
+	client.assertDone(t)
+}

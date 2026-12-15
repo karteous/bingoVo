@@ -54,6 +54,7 @@ func (manager *Manager) SendSMS(
 		manager.setResult(id, state, nil, err)
 		return result, err
 	}
+	manager.ensureQuectelCTSMSConfig(ctx, client, state)
 	for _, command := range parts[0].setup {
 		if _, err := manager.command(ctx, client, command); err != nil {
 			result.SubmissionStatus = "setup_failed"
@@ -120,6 +121,27 @@ func (manager *Manager) SendSMS(
 		if submitErr == nil {
 			continue
 		}
+		if len(parts) == 1 && result.PartsAccepted == 0 && isCMSError350(submitErr) {
+			if retryPart, retryErr, retried := manager.retrySMSWithoutStatusReport(ctx, client, part); retried {
+				partResult = retryPart
+				submitErr = retryErr
+				result.PartResults = []SMSPartResult{partResult}
+				result.PartsAttempted = 1
+				if partResult.AcceptedByModem {
+					result.PartsAccepted = 1
+				} else {
+					result.PartsAccepted = 0
+				}
+				result.ModemFinal = partResult.ModemFinal
+				result.MessageReference = partResult.MessageReference
+				result.ReferenceKnown = partResult.ReferenceKnown
+				result.AcceptedByModem = partResult.AcceptedByModem
+				result.ModemEvidence = append([]string(nil), partResult.ModemEvidence...)
+				if submitErr == nil {
+					continue
+				}
+			}
+		}
 		var commandErr *modem.CommandError
 		switch {
 		case len(parts) == 1:
@@ -174,6 +196,7 @@ func (manager *Manager) ListSMS(
 		manager.setResult(id, state, nil, err)
 		return SMSListing{}, err
 	}
+	manager.ensureQuectelCTSMSConfig(ctx, client, state)
 	if _, err := manager.command(ctx, client, "AT+CMGF=0"); err != nil {
 		manager.setResult(id, state, nil, err)
 		return SMSListing{}, err
@@ -521,4 +544,112 @@ func parseSMSStorageStatus(value string) SMSStorageStatus {
 	default:
 		return SMSStatusUnknown
 	}
+}
+
+func isChinaTelecomSnapshot(snapshot *Snapshot) bool {
+	if snapshot == nil {
+		return false
+	}
+	plmn := profileSwitchHPLMN(*snapshot)
+	switch plmn {
+	case "46003", "46005", "46011":
+		return true
+	default:
+		return false
+	}
+}
+
+// ensureQuectelCTSMSConfig 在 EC20 + 中国电信卡上自动应用 LTE 短信存储与域配置，避免手动下发 AT。
+func (manager *Manager) ensureQuectelCTSMSConfig(ctx context.Context, client modem.Client, state *managedDevice) {
+	if manager == nil || state == nil || client == nil {
+		return
+	}
+	if !isEC20Candidate(manager.candidateFor(state)) {
+		return
+	}
+	manager.mu.RLock()
+	snap := state.snapshot
+	manager.mu.RUnlock()
+	if !isChinaTelecomSnapshot(snap) {
+		return
+	}
+	iccid := strings.TrimSpace(snap.ICCID)
+	if state.ctSMSClient == client && state.ctSMSICCID == iccid {
+		return
+	}
+	for _, cmd := range []string{
+		`AT+QCFG="ltesms/format",1`,
+		`AT+QCFG="ltectcc/smsstorage",1`,
+		`AT+CGSMS=2`,
+	} {
+		_, _ = manager.command(ctx, client, cmd)
+	}
+	state.ctSMSClient = client
+	state.ctSMSICCID = iccid
+}
+
+func isCMSError350(err error) bool {
+	var commandErr *modem.CommandError
+	if !errors.As(err, &commandErr) {
+		return false
+	}
+	return strings.Contains(strings.ToUpper(commandErr.Final), "+CMS ERROR: 350")
+}
+
+func (manager *Manager) retrySMSWithoutStatusReport(
+	ctx context.Context,
+	client modem.Client,
+	part preparedSMS,
+) (SMSPartResult, error, bool) {
+	var retryPayload []byte
+	switch part.encoding {
+	case SMSEncodingGSM7Text:
+		if _, err := manager.command(ctx, client, "AT+CSMP=17,167,0,0"); err != nil {
+			return SMSPartResult{}, err, false
+		}
+		retryPayload = part.payload
+	case SMSEncodingGSM7PDU, SMSEncodingUCS2PDU:
+		if len(part.payload) < 4 {
+			return SMSPartResult{}, nil, false
+		}
+		foVal, err := strconv.ParseUint(string(part.payload[2:4]), 16, 8)
+		if err != nil || foVal&0x20 == 0 {
+			return SMSPartResult{}, nil, false
+		}
+		retryPayload = append([]byte(nil), part.payload...)
+		copy(retryPayload[2:4], fmt.Sprintf("%02X", byte(foVal)&^0x20))
+	default:
+		return SMSPartResult{}, nil, false
+	}
+
+	response, submitErr := manager.prompt(ctx, client, part.prompt, retryPayload)
+	reference, found := parseCMGSReference(response)
+	partResult := SMSPartResult{
+		Part:             part.part,
+		Total:            part.total,
+		MessageReference: reference,
+		ReferenceKnown:   found,
+		AcceptedByModem:  response.OK() && found,
+		SubmissionStatus: "unknown",
+		ModemFinal:       response.Final,
+		ModemEvidence:    append([]string(nil), response.Lines...),
+		SubmittedAt:      time.Now().UTC(),
+	}
+	switch {
+	case submitErr != nil && found:
+		partResult.SubmissionStatus = "reference_returned_without_final"
+	case submitErr != nil:
+		var commandErr *modem.CommandError
+		if errors.As(submitErr, &commandErr) {
+			partResult.SubmissionStatus = "rejected_by_modem"
+		}
+	case !found:
+		partResult.SubmissionStatus = "unconfirmed_without_reference"
+	default:
+		partResult.SubmissionStatus = "accepted_by_modem"
+	}
+	if submitErr == nil && !found {
+		submitErr = ErrSMSReferenceMissing
+	}
+	return partResult, submitErr, true
 }

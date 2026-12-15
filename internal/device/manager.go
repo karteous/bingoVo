@@ -159,6 +159,8 @@ type managedDevice struct {
 	remoteprocGeneration uint64
 	resetATProfileOnLock bool
 	simPIN               string
+	ctSMSClient          modem.Client
+	ctSMSICCID           string
 }
 
 func NewManager(options Options) (*Manager, error) {
