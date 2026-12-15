@@ -10,13 +10,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
 )
 
 type geminiTransport struct {
-	ws *websocket.Conn
+	ws      *websocket.Conn
+	writeMu sync.Mutex
 }
 
 func dialGemini(ctx context.Context, endpoint, apiKey string) (*geminiTransport, error) {
@@ -60,7 +62,9 @@ func (g *geminiTransport) sendJSON(ctx context.Context, payload map[string]any) 
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	return g.ws.Write(ctx, websocket.MessageText, data)
 }
@@ -433,9 +437,9 @@ func geminiSetupPayload(cfg Config, prompt string) map[string]any {
 			"realtimeInputConfig": map[string]any{
 				"automaticActivityDetection": map[string]any{
 					"disabled":                 false,
-					"startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
+					"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
 					"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
-					"prefixPaddingMs":          40,
+					"prefixPaddingMs":          120,
 					"silenceDurationMs":        600,
 				},
 			},

@@ -301,7 +301,7 @@ func (a *Agent) noteAudio(ctx context.Context, call CallSession, u Usage) {
 	level := "info"
 	if u.ArrivalSpeed > 0 && u.ArrivalSpeed < 1.3 {
 		level = "warn"
-		text += "。语音从百炼传过来的速度跟不上说话速度，通常是到接口地域的网络太慢（例如经代理访问新加坡），可以换离你更近的地域或调整网络"
+		text += "。语音从 AI 接口传过来的速度跟不上说话速度，通常是到接口地域的网络太慢（例如经代理访问），可以换离你更近的地域或调整网络"
 	}
 	call.Note(ctx, level, text)
 }
@@ -318,7 +318,7 @@ func (a *Agent) noteFlow(ctx context.Context, call CallSession, u Usage) {
 	switch {
 	case u.CallerSec < u.TalkSec/2 || u.AudioGaps > 0:
 		why = append(why, fmt.Sprintf("对方的声音只收到一部分（中断 %d 次），是模组的通话音频断了，AI 听不到", u.AudioGaps))
-	case u.SpeechTurns == 0:
+	case u.SpeechTurns == 0 && u.Heard == 0:
 		why = append(why, "AI 一次也没听到对方开口")
 		if u.CallerLevel < quietLevel {
 			why = append(why, "对方声音太小，可能是模组下行音量低或线路问题")

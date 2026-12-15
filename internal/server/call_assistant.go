@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -1434,6 +1435,26 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 	}
 	defer c.stopOnly()
 
+	var rxFrames, txFrames atomic.Int64
+	var readErrVal atomic.Value
+	defer func() {
+		if c.mgr != nil && c.mgr.s != nil && c.mgr.s.logger != nil {
+			readErrStr := ""
+			if v := readErrVal.Load(); v != nil {
+				if err, ok := v.(error); ok && err != nil {
+					readErrStr = err.Error()
+				}
+			}
+			c.mgr.s.logger.Info("cellular media loop finished",
+				"category", "call",
+				"device_id", c.deviceID,
+				"rx_frames", rxFrames.Load(),
+				"tx_frames", txFrames.Load(),
+				"read_err", readErrStr,
+			)
+		}
+	}()
+
 	txCh := make(chan cellularTxTick, 2)
 	c.wg.Add(1)
 	go func() {
@@ -1447,8 +1468,10 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 			}
 			samples, err := c.media.ReadPCM(ctx)
 			if err != nil {
+				readErrVal.Store(err)
 				return
 			}
+			rxFrames.Add(1)
 			if c.recorder != nil {
 				c.recorder.AddDownlink(samples)
 			}
@@ -1484,6 +1507,8 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 					loggedWriteErr = true
 					c.mgr.s.logger.Warn("assistant cellular uplink WritePCM error", "device_id", c.deviceID, "error", err)
 				}
+			} else {
+				txFrames.Add(1)
 			}
 		}
 	}

@@ -492,3 +492,38 @@ func TestPreviewWAV(t *testing.T) {
 		t.Fatalf("expected valid WAV header, got len=%d header=%q", len(wav), string(wav[:min(12, len(wav))]))
 	}
 }
+
+type noteCaptureSession struct {
+	*fakeLine
+	notes []string
+}
+
+func (n *noteCaptureSession) DeviceID() string                                        { return "ec20" }
+func (n *noteCaptureSession) RecordID() int64                                         { return 1 }
+func (n *noteCaptureSession) Number() string                                          { return "10086" }
+func (n *noteCaptureSession) Lines() []TranscriptLine                                 { return nil }
+func (n *noteCaptureSession) Underruns() int                                          { return 0 }
+func (n *noteCaptureSession) SaveNote(context.Context, string, string) error          { return nil }
+func (n *noteCaptureSession) Note(_ context.Context, level, text string)              { n.notes = append(n.notes, level+":"+text) }
+
+func TestNoteFlowNoFalseZeroSpeechWhenHeard(t *testing.T) {
+	sess := &noteCaptureSession{fakeLine: newFakeLine()}
+	a := &Agent{}
+	a.noteFlow(context.Background(), sess, Usage{
+		TalkSec:     12,
+		CallerSec:   11,
+		CallerLevel: 1104,
+		SpeechTurns: 0,
+		Heard:       1,
+		Replies:     2,
+	})
+	if len(sess.notes) != 1 {
+		t.Fatalf("expected 1 note, got %d", len(sess.notes))
+	}
+	if strings.Contains(sess.notes[0], "AI 一次也没听到对方开口") {
+		t.Fatalf("unexpected false zero-speech warning: %s", sess.notes[0])
+	}
+	if !strings.HasPrefix(sess.notes[0], "info:") {
+		t.Fatalf("expected info level when caller speech was heard, got %s", sess.notes[0])
+	}
+}

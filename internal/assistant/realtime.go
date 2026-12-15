@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,8 +29,9 @@ type realtimeTransport interface {
 
 // conn is a Qwen-Omni-Realtime WebSocket session.
 type conn struct {
-	ws  *websocket.Conn
-	seq atomic.Int64
+	ws      *websocket.Conn
+	writeMu sync.Mutex
+	seq     atomic.Int64
 }
 
 func dial(ctx context.Context, endpoint, apiKey string) (*conn, error) {
@@ -59,7 +61,9 @@ func (c *conn) send(ctx context.Context, event map[string]any) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	return c.ws.Write(ctx, websocket.MessageText, data)
 }

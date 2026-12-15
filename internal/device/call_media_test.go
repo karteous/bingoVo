@@ -280,3 +280,23 @@ func TestCellularCallMediaHandlesWriteTimeoutsAndRecovers(t *testing.T) {
 		t.Fatalf("subsequent WritePCM after recovery failed: %v", err)
 	}
 }
+
+func TestCellularCallMediaWritePacingPreventsBurst(t *testing.T) {
+	port := &fakeSerialPort{}
+	m := &cellularCallMedia{
+		deviceID:         "ec20",
+		port:             port,
+		closedCh:         make(chan struct{}),
+		minWriteInterval: 25 * time.Millisecond,
+	}
+	frame := make([]int16, cellularPCMFrameSamples)
+	start := time.Now()
+	for i := range 3 {
+		if err := m.WritePCM(frame); err != nil {
+			t.Fatalf("WritePCM[%d] failed: %v", i, err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed < 45*time.Millisecond {
+		t.Fatalf("expected 3 paced writes (>=45ms), took %v", elapsed)
+	}
+}

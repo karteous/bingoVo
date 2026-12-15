@@ -268,17 +268,15 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 	greeted := false
 
 	sendErr := make(chan error, 1)
+	audioOut := make(chan []byte, 16)
 	var frames, loudness atomic.Int64
 	var lastFrame atomic.Int64
 	lastFrame.Store(time.Now().UnixNano())
 	go func() {
+		defer close(audioOut)
 		var up upsampler
 		var batch []byte
 		upsample := format.in != lineRate
-		batchFrames := sendEvery
-		if cfg.Provider == ProviderGemini {
-			batchFrames = 2 // 40 ms chunks recommended for Gemini Live VAD
-		}
 		n := 0
 		for {
 			select {
@@ -299,13 +297,42 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 					frame = up.process(frame)
 				}
 				batch = append(batch, frame...)
-				if n++; n%batchFrames != 0 {
+				if n++; n%sendEvery != 0 {
 					continue
 				}
-				err := c.sendAudio(ctx, batch)
+				chunk := append([]byte(nil), batch...)
 				batch = batch[:0]
-				if err != nil {
-					sendErr <- err
+				select {
+				case audioOut <- chunk:
+				default:
+					select {
+					case <-audioOut:
+					default:
+					}
+					select {
+					case audioOut <- chunk:
+					default:
+					}
+				}
+			}
+		}
+	}()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-line.Done():
+				return
+			case chunk, ok := <-audioOut:
+				if !ok {
+					return
+				}
+				if err := c.sendAudio(ctx, chunk); err != nil {
+					select {
+					case sendErr <- err:
+					default:
+					}
 					return
 				}
 			}

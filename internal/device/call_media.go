@@ -20,8 +20,9 @@ const (
 	cellularPCMFrameSamples = 320
 	cellularPCMFrameBytes   = cellularPCMFrameSamples * 2
 
-	cellularPCMStallTimeout  = 1500 * time.Millisecond
-	cellularPCMMaxRecoveries = 3
+	cellularPCMStallTimeout     = 1500 * time.Millisecond
+	cellularPCMMaxRecoveries    = 3
+	cellularPCMMinWriteInterval = 32 * time.Millisecond
 )
 
 var errPCMWriteTimeout = errors.New("cellular PCM serial write timed out")
@@ -54,10 +55,12 @@ type cellularCallMedia struct {
 	port            pcmSerialPort
 	readBuf         []byte
 	aligner         pcmAligner
-	writeMu         sync.Mutex
-	writeStallSince time.Time
-	writeTimeouts   int
-	writeOKLogged   bool
+	writeMu          sync.Mutex
+	minWriteInterval time.Duration
+	lastWriteAt      time.Time
+	writeStallSince  time.Time
+	writeTimeouts    int
+	writeOKLogged    bool
 	closeOnce       sync.Once
 	closedCh        chan struct{}
 	onClose         func()
@@ -158,6 +161,10 @@ func (manager *Manager) PrepareCellularCallAudio(ctx context.Context, id string)
 		return
 	}
 	_, _ = manager.ExecuteAT(ctx, id, "AT+QPCMV=1,0")
+	select {
+	case <-ctx.Done():
+	case <-time.After(50 * time.Millisecond):
+	}
 }
 
 // OpenCellularCallMedia enables Quectel USB NMEA PCM audio (AT+QPCMV=1,0) and
@@ -209,13 +216,14 @@ func (manager *Manager) OpenCellularCallMedia(ctx context.Context, id string) (C
 	}
 
 	session := &cellularCallMedia{
-		manager:      manager,
-		deviceID:     id,
-		nmeaPath:     nmeaPath,
-		port:         port,
-		closedCh:     make(chan struct{}),
-		pcmEnabled:   true,
-		stallTimeout: cellularPCMStallTimeout,
+		manager:          manager,
+		deviceID:         id,
+		nmeaPath:         nmeaPath,
+		port:             port,
+		closedCh:         make(chan struct{}),
+		pcmEnabled:       true,
+		stallTimeout:     cellularPCMStallTimeout,
+		minWriteInterval: cellularPCMMinWriteInterval,
 	}
 	session.recoverFn = session.recoverPCMStream
 	session.onClose = func() {
@@ -469,6 +477,17 @@ func (m *cellularCallMedia) WritePCM(samples []int16) error {
 	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
+	if m.minWriteInterval > 0 && !m.lastWriteAt.IsZero() {
+		if wait := m.minWriteInterval - time.Since(m.lastWriteAt); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-m.closedCh:
+				timer.Stop()
+				return io.ErrClosedPipe
+			case <-timer.C:
+			}
+		}
+	}
 	port := m.currentPort()
 	if port == nil {
 		return nil
@@ -509,11 +528,14 @@ func (m *cellularCallMedia) WritePCM(samples []int16) error {
 					writeTimer.Stop()
 					m.triggerStallRecovery(context.Background(), "write_stall")
 				}
+				m.lastWriteAt = time.Now()
 				return nil
 			}
+			m.lastWriteAt = time.Now()
 			return err
 		}
 	}
+	m.lastWriteAt = time.Now()
 	m.writeStallSince = time.Time{}
 	m.writeTimeouts = 0
 	if !m.writeOKLogged && m.manager != nil && m.manager.logger != nil {
