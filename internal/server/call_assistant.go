@@ -1422,11 +1422,6 @@ func (c *assistantCallSession) start() {
 	}()
 }
 
-const (
-	cellularStallTrigger = 120 * time.Millisecond
-	cellularFallbackStep = 40 * time.Millisecond
-)
-
 func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel context.CancelFunc) {
 	defer c.wg.Done()
 	if cancel != nil {
@@ -1459,42 +1454,8 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 		}
 	}()
 
-	// 开局预写 2 帧 40ms 静音，激活模组双向 PCM 流并建立抗抖动水位。
-	primeSilence := make([]int16, 320)
-	for range 2 {
-		_ = c.media.WritePCM(primeSilence)
-	}
 	shaper := newUplinkShaper(c, 0.65)
 	loggedWriteErr := false
-
-	fallback := time.NewTimer(cellularStallTrigger)
-	defer fallback.Stop()
-	resetTimer := func(d time.Duration) {
-		if !fallback.Stop() {
-			select {
-			case <-fallback.C:
-			default:
-			}
-		}
-		fallback.Reset(d)
-	}
-
-	writeFrame := func(toWrite []int16, callerSamples []int16) bool {
-		if c.recorder != nil {
-			c.recorder.AddUplink(toWrite)
-		}
-		c.broadcastListen(toWrite, callerSamples)
-		if err := c.media.WritePCM(toWrite); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
-				return false
-			}
-			if !loggedWriteErr && c.mgr != nil && c.mgr.s != nil && c.mgr.s.logger != nil {
-				loggedWriteErr = true
-				c.mgr.s.logger.Warn("assistant cellular uplink WritePCM error", "device_id", c.deviceID, "error", err)
-			}
-		}
-		return true
-	}
 
 	for {
 		select {
@@ -1504,20 +1465,24 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 			if !ok {
 				return
 			}
-			resetTimer(cellularStallTrigger)
 			if c.recorder != nil {
 				c.recorder.AddDownlink(samples)
 			}
 			c.pushCallerFrames(samples)
+
 			toWrite := shaper.next(len(samples))
-			if !writeFrame(toWrite, samples) {
-				return
+			if c.recorder != nil {
+				c.recorder.AddUplink(toWrite)
 			}
-		case <-fallback.C:
-			fallback.Reset(cellularFallbackStep)
-			toWrite := shaper.next(320)
-			if !writeFrame(toWrite, nil) {
-				return
+			c.broadcastListen(toWrite, samples)
+			if err := c.media.WritePCM(toWrite); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
+					return
+				}
+				if !loggedWriteErr && c.mgr != nil && c.mgr.s != nil && c.mgr.s.logger != nil {
+					loggedWriteErr = true
+					c.mgr.s.logger.Warn("assistant cellular uplink WritePCM error", "device_id", c.deviceID, "error", err)
+				}
 			}
 		}
 	}

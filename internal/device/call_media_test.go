@@ -1,11 +1,15 @@
 package device
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
 	"reflect"
 	"testing"
+	"time"
+
+	"go.bug.st/serial"
 )
 
 func TestPCMAlignerRepairsOddByteShift(t *testing.T) {
@@ -59,5 +63,71 @@ func TestConfigureCellularUSBAudio(t *testing.T) {
 	}
 	if !reflect.DeepEqual(sent, want) {
 		t.Fatalf("commands = %v, want %v", sent, want)
+	}
+}
+
+type fakeSerialPort struct {
+	data   []byte
+	offset int
+	closed bool
+}
+
+func (f *fakeSerialPort) SetMode(*serial.Mode) error { return nil }
+func (f *fakeSerialPort) Read(p []byte) (int, error) {
+	if f.offset >= len(f.data) {
+		time.Sleep(5 * time.Millisecond)
+		return 0, nil
+	}
+	n := copy(p, f.data[f.offset:])
+	f.offset += n
+	return n, nil
+}
+func (f *fakeSerialPort) Write(p []byte) (int, error)             { return len(p), nil }
+func (f *fakeSerialPort) Drain() error                            { return nil }
+func (f *fakeSerialPort) ResetInputBuffer() error                 { return nil }
+func (f *fakeSerialPort) ResetOutputBuffer() error                { return nil }
+func (f *fakeSerialPort) SetDTR(bool) error                       { return nil }
+func (f *fakeSerialPort) SetRTS(bool) error                       { return nil }
+func (f *fakeSerialPort) GetModemStatusBits() (*serial.ModemStatusBits, error) {
+	return &serial.ModemStatusBits{}, nil
+}
+func (f *fakeSerialPort) SetReadTimeout(time.Duration) error { return nil }
+func (f *fakeSerialPort) Close() error                       { f.closed = true; return nil }
+func (f *fakeSerialPort) Break(time.Duration) error          { return nil }
+
+func TestCellularCallMediaRecoversFromReadStall(t *testing.T) {
+	stalledPort := &fakeSerialPort{}
+	pcm := bytes.Repeat([]byte{0x34, 0x12}, cellularPCMFrameSamples+1)
+	freshPort := &fakeSerialPort{data: pcm}
+
+	m := &cellularCallMedia{
+		deviceID:     "ec20",
+		port:         stalledPort,
+		closedCh:     make(chan struct{}),
+		stallTimeout: 30 * time.Millisecond,
+	}
+	recovers := 0
+	m.recoverFn = func(context.Context) error {
+		recovers++
+		if old := m.replacePort(freshPort); old != nil {
+			_ = old.Close()
+		}
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	samples, err := m.ReadPCM(ctx)
+	if err != nil {
+		t.Fatalf("ReadPCM failed after stall recovery: %v", err)
+	}
+	if recovers != 1 {
+		t.Fatalf("expected 1 recovery attempt, got %d", recovers)
+	}
+	if !stalledPort.closed {
+		t.Fatal("expected stalled port to be closed on recovery")
+	}
+	if len(samples) != cellularPCMFrameSamples || samples[0] != 0x1234 {
+		t.Fatalf("unexpected recovered samples: len=%d first=0x%x", len(samples), samples[0])
 	}
 }

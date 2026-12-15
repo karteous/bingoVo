@@ -20,6 +20,9 @@ const (
 	// 320 samples @ 8 kHz = 40 ms per frame (640 bytes of signed 16-bit LE PCM).
 	cellularPCMFrameSamples = 320
 	cellularPCMFrameBytes   = cellularPCMFrameSamples * 2
+
+	cellularPCMStallTimeout  = 1500 * time.Millisecond
+	cellularPCMMaxRecoveries = 3
 )
 
 // CallMediaSession is a bidirectional 8 kHz mono 16-bit signed PCM stream.
@@ -37,16 +40,21 @@ type CallMediaHandoff interface {
 }
 
 type cellularCallMedia struct {
-	manager    *Manager
-	deviceID   string
-	port       serial.Port
-	readBuf    []byte
-	aligner    pcmAligner
-	writeMu    sync.Mutex
-	closeOnce  sync.Once
-	closedCh   chan struct{}
-	onClose    func()
-	pcmEnabled bool
+	manager      *Manager
+	deviceID     string
+	nmeaPath     string
+	portMu       sync.RWMutex
+	port         serial.Port
+	readBuf      []byte
+	aligner      pcmAligner
+	writeMu      sync.Mutex
+	closeOnce    sync.Once
+	closedCh     chan struct{}
+	onClose      func()
+	pcmEnabled   bool
+	recoveries   int
+	stallTimeout time.Duration
+	recoverFn    func(context.Context) error
 }
 
 // pcmAligner repairs 16-bit sample boundary shifts on USB NMEA PCM streams
@@ -182,27 +190,22 @@ func (manager *Manager) OpenCellularCallMedia(ctx context.Context, id string) (C
 		}
 	}
 
-	port, err := serial.Open(nmeaPath, &serial.Mode{
-		BaudRate: 115200,
-		DataBits: 8,
-		Parity:   serial.NoParity,
-		StopBits: serial.OneStopBit,
-	})
+	port, err := openNMEAPCMPort(nmeaPath)
 	if err != nil {
 		_, _ = manager.ExecuteAT(context.Background(), id, "AT+QPCMV=0")
 		return nil, fmt.Errorf("open NMEA PCM audio port %s: %w", nmeaPath, err)
 	}
-	_ = port.SetReadTimeout(100 * time.Millisecond)
-	_ = port.ResetInputBuffer()
-	_ = port.ResetOutputBuffer()
 
 	session := &cellularCallMedia{
-		manager:    manager,
-		deviceID:   id,
-		port:       port,
-		closedCh:   make(chan struct{}),
-		pcmEnabled: true,
+		manager:      manager,
+		deviceID:     id,
+		nmeaPath:     nmeaPath,
+		port:         port,
+		closedCh:     make(chan struct{}),
+		pcmEnabled:   true,
+		stallTimeout: cellularPCMStallTimeout,
 	}
+	session.recoverFn = session.recoverPCMStream
 	session.onClose = func() {
 		activeCallMediaMu.Lock()
 		if activeCallMedia[id] == session {
@@ -243,8 +246,124 @@ func configureCellularUSBAudio(ctx context.Context, exec func(context.Context, s
 	}
 }
 
+func openNMEAPCMPort(nmeaPath string) (serial.Port, error) {
+	port, err := serial.Open(nmeaPath, &serial.Mode{
+		BaudRate: 115200,
+		DataBits: 8,
+		Parity:   serial.NoParity,
+		StopBits: serial.OneStopBit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	_ = port.SetReadTimeout(100 * time.Millisecond)
+	_ = port.ResetInputBuffer()
+	_ = port.ResetOutputBuffer()
+	return port, nil
+}
+
+func (m *cellularCallMedia) currentPort() serial.Port {
+	m.portMu.RLock()
+	p := m.port
+	m.portMu.RUnlock()
+	return p
+}
+
+func (m *cellularCallMedia) replacePort(next serial.Port) serial.Port {
+	m.portMu.Lock()
+	old := m.port
+	m.port = next
+	m.portMu.Unlock()
+	return old
+}
+
+func (m *cellularCallMedia) recoverPCMStream(ctx context.Context) error {
+	if m.manager == nil || m.nmeaPath == "" {
+		return nil
+	}
+	select {
+	case <-m.closedCh:
+		return io.EOF
+	default:
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	if resp, err := m.manager.ExecuteAT(opCtx, m.deviceID, "AT+CLCC"); err == nil && resp.OK() {
+		if !strings.Contains(strings.ToUpper(resp.Text()), "+CLCC:") {
+			return io.EOF
+		}
+	}
+
+	qpcmvState := ""
+	if resp, err := m.manager.ExecuteAT(opCtx, m.deviceID, "AT+QPCMV?"); err == nil {
+		qpcmvState = strings.ReplaceAll(strings.TrimSpace(resp.Text()), "\n", " ")
+	}
+	if m.manager.logger != nil {
+		m.manager.logger.Warn("cellular PCM stream stalled; cycling AT+QPCMV to recover",
+			"category", "call", "device_id", m.deviceID, "attempt", m.recoveries, "qpcmv", qpcmvState)
+	}
+
+	m.writeMu.Lock()
+	if old := m.replacePort(nil); old != nil {
+		_ = old.Close()
+	}
+	m.writeMu.Unlock()
+
+	_, _ = m.manager.ExecuteAT(opCtx, m.deviceID, "AT+QPCMV=0")
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-m.closedCh:
+		return io.EOF
+	case <-time.After(80 * time.Millisecond):
+	}
+	_, err := m.manager.ExecuteAT(opCtx, m.deviceID, "AT+QPCMV=1,0")
+
+	select {
+	case <-m.closedCh:
+		return io.EOF
+	default:
+	}
+
+	newPort, openErr := openNMEAPCMPort(m.nmeaPath)
+	if openErr != nil {
+		if m.manager.logger != nil {
+			m.manager.logger.Warn("reopen NMEA PCM port after stall failed",
+				"category", "call", "device_id", m.deviceID, "attempt", m.recoveries, "error", openErr)
+		}
+		return openErr
+	}
+
+	m.writeMu.Lock()
+	select {
+	case <-m.closedCh:
+		m.writeMu.Unlock()
+		_ = newPort.Close()
+		return io.EOF
+	default:
+		m.replacePort(newPort)
+		m.writeMu.Unlock()
+	}
+
+	if m.manager.logger != nil {
+		m.manager.logger.Info("cellular PCM stream recovered",
+			"category", "call", "device_id", m.deviceID, "attempt", m.recoveries, "qpcmv_err", err)
+	}
+	return nil
+}
+
 func (m *cellularCallMedia) ReadPCM(ctx context.Context) ([]int16, error) {
 	tmp := make([]byte, 1024)
+	stallTimeout := m.stallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = cellularPCMStallTimeout
+	}
+	lastDataAt := time.Now()
 	for {
 		for len(m.readBuf) < cellularPCMFrameBytes+1 {
 			select {
@@ -254,11 +373,26 @@ func (m *cellularCallMedia) ReadPCM(ctx context.Context) ([]int16, error) {
 				return nil, io.EOF
 			default:
 			}
-			n, err := m.port.Read(tmp)
+			port := m.currentPort()
+			if port == nil {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-m.closedCh:
+					return nil, io.EOF
+				case <-time.After(20 * time.Millisecond):
+				}
+				continue
+			}
+			n, err := port.Read(tmp)
 			if n > 0 {
 				m.readBuf = append(m.readBuf, tmp[:n]...)
+				lastDataAt = time.Now()
 			}
 			if err != nil {
+				if m.currentPort() != port {
+					continue
+				}
 				if errors.Is(err, io.EOF) {
 					return nil, io.EOF
 				}
@@ -270,6 +404,18 @@ func (m *cellularCallMedia) ReadPCM(ctx context.Context) ([]int16, error) {
 				default:
 					return nil, err
 				}
+			}
+			if n == 0 && time.Since(lastDataAt) >= stallTimeout {
+				if m.recoverFn != nil && m.recoveries < cellularPCMMaxRecoveries {
+					m.recoveries++
+					recErr := m.recoverFn(ctx)
+					if errors.Is(recErr, io.EOF) || errors.Is(recErr, context.Canceled) {
+						return nil, recErr
+					}
+					m.readBuf = m.readBuf[:0]
+					m.aligner = pcmAligner{}
+				}
+				lastDataAt = time.Now()
 			}
 		}
 		if m.aligner.check(m.readBuf) {
@@ -302,13 +448,20 @@ func (m *cellularCallMedia) WritePCM(samples []int16) error {
 	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
+	port := m.currentPort()
+	if port == nil {
+		return nil
+	}
 	written := 0
 	for written < len(buf) {
-		n, err := m.port.Write(buf[written:])
+		n, err := port.Write(buf[written:])
 		if n > 0 {
 			written += n
 		}
 		if err != nil {
+			if m.currentPort() != port {
+				return nil
+			}
 			return err
 		}
 	}
@@ -324,8 +477,8 @@ func (m *cellularCallMedia) closePortOnly() error {
 	var closeErr error
 	m.closeOnce.Do(func() {
 		close(m.closedCh)
-		if m.port != nil {
-			closeErr = m.port.Close()
+		if p := m.replacePort(nil); p != nil {
+			closeErr = p.Close()
 		}
 		if m.onClose != nil {
 			m.onClose()
@@ -338,8 +491,8 @@ func (m *cellularCallMedia) Close() error {
 	var closeErr error
 	m.closeOnce.Do(func() {
 		close(m.closedCh)
-		if m.port != nil {
-			closeErr = m.port.Close()
+		if p := m.replacePort(nil); p != nil {
+			closeErr = p.Close()
 		}
 		if m.pcmEnabled && m.manager != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

@@ -299,36 +299,50 @@ func TestCellularClockLockedUplink(t *testing.T) {
 
 	media.mu.Lock()
 	defer media.mu.Unlock()
-	// 2 prime writes + 4 clock-locked writes = 6 writes of 320 samples each
-	if len(media.writes) != 6 {
-		t.Fatalf("expected 6 writes (2 prime + 4 reads), got %d", len(media.writes))
+	// 4 clock-locked reads = 4 writes of 320 samples each (no upfront blind silence)
+	if len(media.writes) != 4 {
+		t.Fatalf("expected 4 writes, got %d", len(media.writes))
 	}
 	for i, w := range media.writes {
 		if len(w) != 320 {
 			t.Fatalf("write[%d] len = %d, want 320", i, len(w))
 		}
 	}
-	// Check gain scaling (0.65 * 10000 = 6500) on non-faded tail sample of write[2]
-	if got := media.writes[2][319]; got != 6500 {
+	// Check gain scaling (0.65 * 10000 = 6500) on non-faded tail sample of write[0]
+	if got := media.writes[0][319]; got != 6500 {
 		t.Fatalf("expected attenuated sample 6500, got %d", got)
 	}
 }
 
-type stallingCellularMedia struct {
-	mu     sync.Mutex
-	writes [][]int16
+type delayedResumeCellularMedia struct {
+	mu      sync.Mutex
+	reads   int
+	writes  [][]int16
 }
 
-func (f *stallingCellularMedia) ReadPCM(ctx context.Context) ([]int16, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-time.After(250 * time.Millisecond):
+func (f *delayedResumeCellularMedia) ReadPCM(ctx context.Context) ([]int16, error) {
+	f.mu.Lock()
+	f.reads++
+	n := f.reads
+	f.mu.Unlock()
+	if n == 1 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	if n > 2 {
 		return nil, io.EOF
 	}
+	frame := make([]int16, 320)
+	for i := range frame {
+		frame[i] = 100
+	}
+	return frame, nil
 }
 
-func (f *stallingCellularMedia) WritePCM(samples []int16) error {
+func (f *delayedResumeCellularMedia) WritePCM(samples []int16) error {
 	f.mu.Lock()
 	cp := append([]int16(nil), samples...)
 	f.writes = append(f.writes, cp)
@@ -336,8 +350,8 @@ func (f *stallingCellularMedia) WritePCM(samples []int16) error {
 	return nil
 }
 
-func TestCellularMediaLoopFallbackWhenReadStalls(t *testing.T) {
-	media := &stallingCellularMedia{}
+func TestCellularMediaLoopPreservesUplinkUntilReadResumes(t *testing.T) {
+	media := &delayedResumeCellularMedia{}
 	sess := newAssistantCallSession(nil, "dev1", "dev1", 0, "10086", "cellular", media, nil, nil, nil)
 
 	pcm := make([]byte, 640)
@@ -358,12 +372,11 @@ func TestCellularMediaLoopFallbackWhenReadStalls(t *testing.T) {
 
 	media.mu.Lock()
 	defer media.mu.Unlock()
-	// 2 prime writes + at least 2 fallback writes while ReadPCM stalls for 250ms
-	if len(media.writes) < 4 {
-		t.Fatalf("expected >= 4 writes during 250ms ReadPCM stall, got %d", len(media.writes))
+	if len(media.writes) != 2 {
+		t.Fatalf("expected 2 writes after delayed ReadPCM resumes, got %d", len(media.writes))
 	}
-	if got := media.writes[2][319]; got != 6500 {
-		t.Fatalf("expected attenuated fallback sample 6500, got %d", got)
+	if got := media.writes[0][319]; got != 6500 {
+		t.Fatalf("expected AI speech preserved and played on first resumed frame (6500), got %d", got)
 	}
 }
 
