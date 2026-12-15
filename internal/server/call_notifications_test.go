@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -156,5 +157,30 @@ func TestWecomAndLarkCallValues(t *testing.T) {
 	lark := larkCallValues(message)
 	if lark["event"] != "call.received" || lark["title"] != "收到来电" || lark["device_label"] != "EC20-Office" {
 		t.Fatalf("larkCallValues = %#v", lark)
+	}
+}
+
+func TestNotifyIncomingCallSkipsActiveNonRingingCall(t *testing.T) {
+	_, _, db := newBearerTestApplication(t)
+	ctx := context.Background()
+	srv := &Server{store: db}
+
+	srv.setActiveCallRecord("ec20", 1, time.Now())
+	srv.NotifyIncomingCall(ctx, IncomingCallNotification{
+		DeviceID:    "ec20",
+		DeviceLabel: "常用",
+		Caller:      "15362186312",
+		Called:      "+8615011618411",
+		Time:        time.Now().UTC(),
+		Environment: "cellular",
+		Ringing:     false,
+	})
+
+	records, err := db.ListCallRecords(ctx, "ec20", 10)
+	if err != nil {
+		t.Fatalf("ListCallRecords: %v", err)
+	}
+	if len(records) != 0 {
+		t.Fatalf("expected 0 inserted call records for active non-ringing CLCC poll, got %d (%+v)", len(records), records)
 	}
 }

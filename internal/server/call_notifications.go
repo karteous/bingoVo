@@ -164,6 +164,9 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 	if notification.Time.IsZero() {
 		notification.Time = time.Now().UTC()
 	}
+	if !notification.Ringing && s.hasActiveCallOnDevice(notification.DeviceID) {
+		return
+	}
 	if s.logger != nil {
 		s.logger.Info("incoming call detected",
 			"category", "call",
@@ -244,7 +247,7 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 		)
 	}
 
-	if s.sipGateway != nil {
+	if notification.Ringing && s.sipGateway != nil {
 		env := notification.Environment
 		if env == "" {
 			env = "cellular"
@@ -285,6 +288,24 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 			}
 		}
 	}
+}
+
+func (s *Server) hasActiveCallOnDevice(deviceID string) bool {
+	if s == nil || strings.TrimSpace(deviceID) == "" {
+		return false
+	}
+	if s.callAssistant != nil && s.callAssistant.IsMediaInUse(deviceID) {
+		return true
+	}
+	if _, hasActive := s.getActiveCallRecord(deviceID); hasActive {
+		return true
+	}
+	if s.sipGateway != nil {
+		if st := s.sipGateway.Status(); st.ActiveCall != nil && st.ActiveCall.DeviceID == deviceID {
+			return true
+		}
+	}
+	return false
 }
 
 // sendCallNotification 按渠道发送来电信息，MeoW 与其他独立标题渠道复用 DetailText。
