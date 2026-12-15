@@ -388,10 +388,27 @@ func TestFormatYakPeerDisplay(t *testing.T) {
 	}
 
 	gotRegion := formatPeerDisplayForYak("13106685767", phonebook.Info{
-		Tag: "广东 佛山 · 中国联通",
+		Region:  "广东 佛山",
+		Carrier: "中国联通",
+		Tag:     "广东 佛山 · 中国联通",
 	}, true)
-	if gotRegion != "广东 佛山 · 中国联通 (13106685767)" {
+	if gotRegion != "广东 佛山 (13106685767)" {
 		t.Fatalf("formatPeerDisplayForYak region = %q", gotRegion)
+	}
+
+	gotTagOnly := formatPeerDisplayForYak("02166247189", phonebook.Info{
+		Tag: "上海 · 固话",
+	}, true)
+	if gotTagOnly != "上海 (02166247189)" {
+		t.Fatalf("formatPeerDisplayForYak tag without region = %q", gotTagOnly)
+	}
+
+	gotCarrierOnly := formatPeerDisplayForYak("13300000000", phonebook.Info{
+		Carrier: "中国电信",
+		Tag:     "中国电信",
+	}, true)
+	if gotCarrierOnly != "" {
+		t.Fatalf("formatPeerDisplayForYak carrier-only = %q, want empty", gotCarrierOnly)
 	}
 }
 

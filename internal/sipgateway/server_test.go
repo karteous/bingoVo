@@ -441,6 +441,10 @@ func TestServerIncomingCallPushToRegisteredClient(t *testing.T) {
 	if !strings.Contains(inv.URI, "sip:1000@127.0.0.1:46001") {
 		t.Fatalf("expected INVITE URI to target registered Contact, got %q", inv.URI)
 	}
+	fromHdr := inv.value("From")
+	if !strings.Contains(fromHdr, "<sip:13800138000@vocat>") || strings.Contains(fromHdr, "<sip:1000@vocat>") {
+		t.Fatalf("expected INVITE From to carry caller URI, got %q", fromHdr)
+	}
 
 	phoneRTP, err := newRTPSession(net.ParseIP("127.0.0.1"), 0, 0)
 	if err != nil {

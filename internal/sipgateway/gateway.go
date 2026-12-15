@@ -2041,9 +2041,15 @@ func (bc *bridgeCall) sendSIPInviteAttempt(ctx context.Context, displayName stri
 	sipCallID := randomHex(14) + "@" + formatURIHost(s.localIP.String())
 	localTag := randomHex(8)
 	fromDisplay := sanitizeDisplayName(displayName)
-	fromHdr := fmt.Sprintf(`"%s" <%s>;tag=%s`, fromDisplay, s.aorURI(), localTag)
+	fromURI := s.aorURI()
+	if s.isServerSide {
+		if callerUser := sanitizeSIPURIUser(firstNonEmpty(bc.incoming.Caller, bc.info.PeerNumber)); callerUser != "" {
+			fromURI = fmt.Sprintf("sip:%s@%s", callerUser, formatURIHost(s.cfg.EffectiveDomain()))
+		}
+	}
+	fromHdr := fmt.Sprintf(`"%s" <%s>;tag=%s`, fromDisplay, fromURI, localTag)
 	if fromDisplay == "" {
-		fromHdr = fmt.Sprintf("<%s>;tag=%s", s.aorURI(), localTag)
+		fromHdr = fmt.Sprintf("<%s>;tag=%s", fromURI, localTag)
 	}
 	targetURI := s.peerTargetURI()
 	toHdr := fmt.Sprintf("<%s>", targetURI)

@@ -121,8 +121,19 @@ func formatPeerDisplayForYak(peer string, info phonebook.Info, ok bool) string {
 	if (info.Risk == "harass" || info.Risk == "courier") && strings.TrimSpace(info.Verdict) != "" {
 		return fmt.Sprintf("%s (%s)", strings.TrimSpace(info.Verdict), peer)
 	}
-	if label := firstNonEmpty(strings.TrimSpace(info.Tag), strings.TrimSpace(info.Region)); label != "" && label != peer {
-		return fmt.Sprintf("%s (%s)", label, peer)
+	if region := strings.TrimSpace(info.Region); region != "" && region != peer {
+		return fmt.Sprintf("%s (%s)", region, peer)
+	}
+	if tag := strings.TrimSpace(info.Tag); tag != "" {
+		if idx := strings.Index(tag, "·"); idx >= 0 {
+			tag = strings.TrimSpace(tag[:idx])
+		}
+		if carrier := strings.TrimSpace(info.Carrier); carrier != "" && tag == carrier {
+			tag = ""
+		}
+		if tag != "" && tag != peer {
+			return fmt.Sprintf("%s (%s)", tag, peer)
+		}
 	}
 	return ""
 }
