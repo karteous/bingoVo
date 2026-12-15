@@ -60,6 +60,7 @@ func TestConfigureCellularUSBAudio(t *testing.T) {
 		`AT+QGPSCFG="outport","none"`,
 		"AT+QSIDET=0",
 		"AT+QMIC=0,0",
+		"AT+QRXGAIN=8192",
 	}
 	if !reflect.DeepEqual(sent, want) {
 		t.Fatalf("commands = %v, want %v", sent, want)

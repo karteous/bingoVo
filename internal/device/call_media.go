@@ -232,11 +232,14 @@ var cellularUSBAudioInitCommands = []string{
 	`AT+QGPSCFG="outport","none"`,
 	"AT+QSIDET=0",
 	"AT+QMIC=0,0",
+	"AT+QRXGAIN=8192",
 }
 
 // configureCellularUSBAudio applies best-effort Quectel AT settings before
 // opening the USB NMEA PCM port: silence GPS output on usbnmea, disable
-// sidetone, and zero the analog microphone gain to prevent RF/USB hum.
+// sidetone, zero the analog microphone gain to prevent RF/USB hum, and
+// reduce the default downlink digital gain (20577 -> 8192, ~-8 dB) so
+// loud cellular caller speech does not clip inside the modem DSP.
 func configureCellularUSBAudio(ctx context.Context, exec func(context.Context, string) error) {
 	if exec == nil {
 		return
