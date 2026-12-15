@@ -448,3 +448,47 @@ func TestParseAudioMimeType(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewWAV(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer ws.Close(websocket.StatusNormalClosure, "")
+		ctx := r.Context()
+
+		if _, _, err := ws.Read(ctx); err != nil {
+			return
+		}
+		_ = ws.Write(ctx, websocket.MessageText, []byte(`{"setupComplete":{}}`))
+
+		if _, _, err := ws.Read(ctx); err != nil {
+			return
+		}
+		pcm := base64.StdEncoding.EncodeToString(sine(24000, 440, 100*time.Millisecond, 4000))
+		b, _ := json.Marshal(map[string]any{
+			"serverContent": map[string]any{
+				"modelTurn": map[string]any{
+					"parts": []any{
+						map[string]any{"inlineData": map[string]any{"mimeType": "audio/pcm;rate=24000", "data": pcm}},
+					},
+				},
+				"turnComplete": true,
+			},
+		})
+		_ = ws.Write(ctx, websocket.MessageText, b)
+	}))
+	defer srv.Close()
+
+	cfg := DefaultConfig()
+	cfg.URL = "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+	wav, err := Preview(context.Background(), cfg, cfg.URL, "gemini-test-key")
+	if err != nil {
+		t.Fatalf("Preview err = %v", err)
+	}
+	if len(wav) <= 44 || string(wav[0:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
+		t.Fatalf("expected valid WAV header, got len=%d header=%q", len(wav), string(wav[:min(12, len(wav))]))
+	}
+}

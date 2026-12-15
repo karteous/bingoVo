@@ -1,7 +1,10 @@
 package device
 
 import (
+	"context"
+	"errors"
 	"math"
+	"reflect"
 	"testing"
 )
 
@@ -37,5 +40,24 @@ func TestPCMAlignerRepairsOddByteShift(t *testing.T) {
 	ratio, rms := pcmRoughness(shifted[offset : offset+cellularPCMFrameBytes])
 	if rms < 4000 || ratio >= pcmAlignGoodAt {
 		t.Fatalf("expected smooth waveform after realignment, got ratio=%.3f rms=%.1f", ratio, rms)
+	}
+}
+
+func TestConfigureCellularUSBAudio(t *testing.T) {
+	var sent []string
+	configureCellularUSBAudio(context.Background(), func(_ context.Context, cmd string) error {
+		sent = append(sent, cmd)
+		if cmd == "AT+QSIDET=0" {
+			return errors.New("unsupported")
+		}
+		return nil
+	})
+	want := []string{
+		`AT+QGPSCFG="outport","none"`,
+		"AT+QSIDET=0",
+		"AT+QMIC=0,0",
+	}
+	if !reflect.DeepEqual(sent, want) {
+		t.Fatalf("commands = %v, want %v", sent, want)
 	}
 }

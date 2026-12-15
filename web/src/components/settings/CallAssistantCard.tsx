@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BotRegular,
   CheckmarkRegular,
   ChevronDownRegular,
   ChevronUpRegular,
   FlashRegular,
+  PlayRegular,
   ServerRegular,
   ShieldRegular,
+  StopRegular,
 } from "@fluentui/react-icons";
 import { api, apiMessage } from "../../api";
 import { useI18n } from "../../lib/i18n";
@@ -35,14 +37,38 @@ const QWEN_MODELS = [
 type Voice = { id: string; name: string };
 
 const VOICES_GEMINI: Voice[] = [
-  { id: "Kore", name: "Kore（自然女声，默认）" },
-  { id: "Aoede", name: "Aoede（柔和女声）" },
-  { id: "Leda", name: "Leda（清亮女声）" },
-  { id: "Zephyr", name: "Zephyr（轻快女声）" },
-  { id: "Puck", name: "Puck（自然男声）" },
-  { id: "Charon", name: "Charon（沉稳男声）" },
-  { id: "Fenrir", name: "Fenrir（浑厚男声）" },
-  { id: "Orus", name: "Orus（稳重男声）" },
+  // 女声 (14)
+  { id: "Kore", name: "Kore（女声 · 自然坚定，默认）" },
+  { id: "Aoede", name: "Aoede（女声 · 柔和清亮）" },
+  { id: "Leda", name: "Leda（女声 · 青春清澈）" },
+  { id: "Zephyr", name: "Zephyr（女声 · 轻快明亮）" },
+  { id: "Sulafat", name: "Sulafat（女声 · 温暖亲切）" },
+  { id: "Callirrhoe", name: "Callirrhoe（女声 · 随和自然）" },
+  { id: "Autonoe", name: "Autonoe（女声 · 明朗活泼）" },
+  { id: "Despina", name: "Despina（女声 · 顺滑流畅）" },
+  { id: "Vindemiatrix", name: "Vindemiatrix（女声 · 温和柔美）" },
+  { id: "Achernar", name: "Achernar（女声 · 轻柔舒缓）" },
+  { id: "Laomedeia", name: "Laomedeia（女声 · 活力明快）" },
+  { id: "Erinome", name: "Erinome（女声 · 清晰干练）" },
+  { id: "Gacrux", name: "Gacrux（女声 · 成熟稳重）" },
+  { id: "Pulcherrima", name: "Pulcherrima（女声 · 利落前卫）" },
+  // 男声 (16)
+  { id: "Puck", name: "Puck（男声 · 自然活泼）" },
+  { id: "Charon", name: "Charon（男声 · 沉稳知性）" },
+  { id: "Fenrir", name: "Fenrir（男声 · 浑厚有力）" },
+  { id: "Orus", name: "Orus（男声 · 坚定稳重）" },
+  { id: "Iapetus", name: "Iapetus（男声 · 清晰干净）" },
+  { id: "Umbriel", name: "Umbriel（男声 · 随和放松）" },
+  { id: "Enceladus", name: "Enceladus（男声 · 柔和气声）" },
+  { id: "Algieba", name: "Algieba（男声 · 顺滑低沉）" },
+  { id: "Algenib", name: "Algenib（男声 · 沙哑磁性）" },
+  { id: "Rasalgethi", name: "Rasalgethi（男声 · 理性清晰）" },
+  { id: "Alnilam", name: "Alnilam（男声 · 沉着坚定）" },
+  { id: "Schedar", name: "Schedar（男声 · 平稳舒缓）" },
+  { id: "Achird", name: "Achird（男声 · 友好亲近）" },
+  { id: "Zubenelgenubi", name: "Zubenelgenubi（男声 · 自然口语）" },
+  { id: "Sadachbia", name: "Sadachbia（男声 · 轻快活力）" },
+  { id: "Sadaltager", name: "Sadaltager（男声 · 博学沉稳）" },
 ];
 
 const VOICES_38: Voice[] = [
@@ -111,7 +137,21 @@ export function CallAssistantCard({
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const [playingPreview, setPlayingPreview] = useState(false);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const stopPreview = useCallback(() => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.src = "";
+      previewAudioRef.current = null;
+    }
+    setPlayingPreview(false);
+  }, []);
+
+  useEffect(() => () => stopPreview(), [stopPreview]);
 
   const applyData = useCallback((d: CallAssistantSettings) => {
     const provider = d.provider === "qwen" ? "qwen" : "gemini";
@@ -199,6 +239,43 @@ export function CallAssistantCard({
     }
   };
 
+  const onPreviewVoice = async () => {
+    if (playingPreview) {
+      stopPreview();
+      return;
+    }
+    stopPreview();
+    setPreviewing(true);
+    try {
+      const r = await api<{ audioBase64: string; mimeType: string }>("/settings/assistant/preview", {
+        method: "POST",
+        body: payload(),
+      });
+      const audio = new Audio(`data:${r.mimeType || "audio/wav"};base64,${r.audioBase64}`);
+      previewAudioRef.current = audio;
+      audio.onended = () => {
+        if (previewAudioRef.current === audio) {
+          previewAudioRef.current = null;
+        }
+        setPlayingPreview(false);
+      };
+      audio.onerror = () => {
+        if (previewAudioRef.current === audio) {
+          previewAudioRef.current = null;
+        }
+        setPlayingPreview(false);
+        message.error(t("音频播放失败"));
+      };
+      setPlayingPreview(true);
+      await audio.play();
+    } catch (e) {
+      stopPreview();
+      message.error(apiMessage(e));
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
   const provider = form?.provider === "qwen" ? "qwen" : "gemini";
   const models = modelsFor(provider);
   const voices = form ? voicesFor(provider, form.model) : VOICES_GEMINI;
@@ -247,14 +324,32 @@ export function CallAssistantCard({
             </div>
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-gray-600 dark:text-gray-300">{t("AI 声音")}</label>
-              <Select
-                value={form.voice}
-                onChange={(voice) => set({ voice })}
-                options={[
-                  ...voices.map((v) => ({ value: v.id, label: v.name })),
-                  ...(!voices.some((v) => v.id === form.voice) ? [{ value: form.voice, label: form.voice }] : []),
-                ]}
-              />
+              <div className="flex items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <Select
+                    value={form.voice}
+                    onChange={(voice) => {
+                      stopPreview();
+                      set({ voice });
+                    }}
+                    options={[
+                      ...voices.map((v) => ({ value: v.id, label: v.name })),
+                      ...(!voices.some((v) => v.id === form.voice) ? [{ value: form.voice, label: form.voice }] : []),
+                    ]}
+                  />
+                </div>
+                <Button
+                  size="default"
+                  variant="default"
+                  loading={previewing}
+                  onClick={() => void onPreviewVoice()}
+                  title={playingPreview ? t("停止试听") : t("试听当前声音与开场白")}
+                  className="shrink-0"
+                >
+                  {playingPreview ? <StopRegular className="text-sm" /> : <PlayRegular className="text-sm" />}
+                  <span>{playingPreview ? t("停止") : t("试听")}</span>
+                </Button>
+              </div>
             </div>
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-gray-600 dark:text-gray-300">{t("语速（本机变速）")}</label>

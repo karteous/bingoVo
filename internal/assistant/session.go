@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -204,8 +205,11 @@ type session struct {
 }
 
 func open(ctx context.Context, cfg Config, endpoint, apiKey string) (*session, error) {
+	return openWithPrompt(ctx, cfg, endpoint, apiKey, instructions(cfg))
+}
+
+func openWithPrompt(ctx context.Context, cfg Config, endpoint, apiKey, prompt string) (*session, error) {
 	cfg.Normalize()
-	prompt := instructions(cfg)
 	if cfg.Provider == ProviderGemini {
 		g, err := dialGemini(ctx, endpoint, apiKey)
 		if err != nil {
@@ -537,6 +541,104 @@ func Test(ctx context.Context, cfg Config, endpoint, apiKey string) (time.Durati
 	}
 	defer ss.close()
 	return time.Since(start), ss.format.String(), nil
+}
+
+// Preview synthesizes a short greeting using cfg's voice/model and returns WAV audio bytes.
+func Preview(ctx context.Context, cfg Config, endpoint, apiKey string) ([]byte, error) {
+	pCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	prompt := "你是语音试听助手，请用自然、亲切的中文口语直接念出用户给你的那句话，不要额外寒暄或解释。"
+	ss, err := openWithPrompt(pCtx, cfg, endpoint, apiKey, prompt)
+	if err != nil {
+		return nil, err
+	}
+	defer ss.close()
+
+	text := strings.TrimSpace(cfg.Greeting)
+	if text == "" {
+		text = DefaultGreeting
+	}
+	if err := ss.c.sendStartGreeting(pCtx, "请直接念出这句话："+text); err != nil {
+		return nil, err
+	}
+
+	outRate := ss.format.out
+	if outRate <= 0 {
+		outRate = 24000
+	}
+	const maxPreviewSec = 15
+	var pcm []byte
+
+	for {
+		select {
+		case <-pCtx.Done():
+			if len(pcm) > 0 {
+				return encodeWAV(pcm, outRate), nil
+			}
+			return nil, errors.New("试听超时：实时语音接口没有返回音频")
+		case e, ok := <-ss.events:
+			if !ok {
+				if len(pcm) > 0 {
+					return encodeWAV(pcm, outRate), nil
+				}
+				select {
+				case rErr := <-ss.readErr:
+					if rErr != nil {
+						return nil, fmt.Errorf("实时语音接口断开了连接：%w", rErr)
+					}
+				default:
+				}
+				return nil, errServerGone
+			}
+			switch e.Type {
+			case "error":
+				return nil, errors.New("实时语音接口报错：" + e.errorText())
+			case "response.audio.delta":
+				if e.SampleRate > 0 {
+					outRate = e.SampleRate
+				}
+				if chunk, err := base64.StdEncoding.DecodeString(e.Delta); err == nil && len(chunk) > 0 {
+					pcm = append(pcm, chunk...)
+					if len(pcm) >= outRate*2*maxPreviewSec {
+						return encodeWAV(pcm, outRate), nil
+					}
+				}
+			case "response.done":
+				if len(pcm) == 0 {
+					return nil, errors.New("实时语音接口没有返回音频")
+				}
+				return encodeWAV(pcm, outRate), nil
+			}
+		}
+	}
+}
+
+func encodeWAV(pcm []byte, sampleRate int) []byte {
+	if sampleRate <= 0 {
+		sampleRate = 24000
+	}
+	dataLen := len(pcm)
+	if dataLen%2 == 1 {
+		dataLen--
+		pcm = pcm[:dataLen]
+	}
+	out := make([]byte, 44+dataLen)
+	copy(out[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(out[4:8], uint32(36+dataLen))
+	copy(out[8:12], "WAVE")
+	copy(out[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(out[16:20], 16) // PCM fmt chunk size
+	binary.LittleEndian.PutUint16(out[20:22], 1)  // PCM format
+	binary.LittleEndian.PutUint16(out[22:24], 1)  // Mono
+	binary.LittleEndian.PutUint32(out[24:28], uint32(sampleRate))
+	binary.LittleEndian.PutUint32(out[28:32], uint32(sampleRate*2))
+	binary.LittleEndian.PutUint16(out[32:34], 2)  // BlockAlign
+	binary.LittleEndian.PutUint16(out[34:36], 16) // BitsPerSample
+	copy(out[36:40], "data")
+	binary.LittleEndian.PutUint32(out[40:44], uint32(dataLen))
+	copy(out[44:], pcm)
+	return out
 }
 
 const frameTime = 20 * time.Millisecond

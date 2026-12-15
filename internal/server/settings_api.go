@@ -142,6 +142,9 @@ func (s *Server) routeSettingsAPI(
 	case "settings/assistant/test":
 		s.handleAssistantTest(w, r)
 		return true
+	case "settings/assistant/preview":
+		s.handleAssistantPreview(w, r)
+		return true
 	case "assistant/status":
 		s.handleAssistantStatus(w, r)
 		return true

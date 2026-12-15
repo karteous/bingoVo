@@ -147,6 +147,10 @@ func (manager *Manager) OpenCellularCallMedia(ctx context.Context, id string) (C
 			return nil, fmt.Errorf("enable USB NMEA PCM audio (AT+QPCMV=1,0): %w", err)
 		}
 	}
+	configureCellularUSBAudio(ctx, func(execCtx context.Context, cmd string) error {
+		_, err := manager.ExecuteAT(execCtx, id, cmd)
+		return err
+	})
 
 	port, err := serial.Open(nmeaPath, &serial.Mode{
 		BaudRate: 115200,
@@ -189,6 +193,24 @@ func findNMEAPortPath(candidate modem.Candidate) string {
 		}
 	}
 	return ""
+}
+
+var cellularUSBAudioInitCommands = []string{
+	`AT+QGPSCFG="outport","none"`,
+	"AT+QSIDET=0",
+	"AT+QMIC=0,0",
+}
+
+// configureCellularUSBAudio applies best-effort Quectel AT settings before
+// opening the USB NMEA PCM port: silence GPS output on usbnmea, disable
+// sidetone, and zero the analog microphone gain to prevent RF/USB hum.
+func configureCellularUSBAudio(ctx context.Context, exec func(context.Context, string) error) {
+	if exec == nil {
+		return
+	}
+	for _, cmd := range cellularUSBAudioInitCommands {
+		_ = exec(ctx, cmd)
+	}
 }
 
 func (m *cellularCallMedia) ReadPCM(ctx context.Context) ([]int16, error) {

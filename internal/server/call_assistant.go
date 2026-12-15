@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -329,6 +330,45 @@ func (s *Server) handleAssistantTest(w http.ResponseWriter, r *http.Request) {
 		"data": map[string]any{
 			"latency_ms": latency.Milliseconds(),
 			"format":     format,
+		},
+	})
+}
+
+func (s *Server) handleAssistantPreview(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var req assistantRequest
+	if err := s.decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	cfg, err := s.withAssistantKey(r.Context(), req)
+	if err != nil {
+		if errors.Is(err, errRetypeClassifierKey) {
+			writeError(w, http.StatusUnprocessableEntity, "retype_api_key", err.Error())
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	if err := cfg.Validate(); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_assistant_config", err.Error())
+		return
+	}
+	if s.callAssistant == nil || s.callAssistant.agent == nil {
+		writeError(w, http.StatusServiceUnavailable, "assistant_unavailable", "AI 接听助手不可用")
+		return
+	}
+	wav, err := s.callAssistant.agent.Preview(r.Context(), cfg)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "assistant_preview_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{
+			"audio_base64": base64.StdEncoding.EncodeToString(wav),
+			"mime_type":    "audio/wav",
 		},
 	})
 }

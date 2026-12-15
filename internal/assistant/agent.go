@@ -446,3 +446,19 @@ func (a *Agent) Test(ctx context.Context, cfg Config) (time.Duration, string, er
 	}
 	return Test(ctx, cfg, endpoint, cfg.Key(llm))
 }
+
+// Preview synthesizes a short greeting using cfg's voice/model and returns WAV audio bytes.
+func (a *Agent) Preview(ctx context.Context, cfg Config) ([]byte, error) {
+	llm, err := a.LLM(ctx)
+	if err != nil {
+		return nil, err
+	}
+	endpoint, err := cfg.Endpoint(llm)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Key(llm) == "" {
+		return nil, errNoKey
+	}
+	return Preview(ctx, cfg, endpoint, cfg.Key(llm))
+}
