@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownLeftRegular,
-  ArrowDownloadRegular,
   ArrowSyncRegular,
   ArrowUpRightRegular,
   BackspaceRegular,
@@ -12,13 +11,15 @@ import {
   HeadphonesRegular,
   MicOffRegular,
   MicRegular,
-  RecordRegular,
+  PauseRegular,
+  PlayRegular,
   Speaker2Regular,
 } from "@fluentui/react-icons";
 import { api, apiMessage } from "../api";
 import { useI18n } from "../lib/i18n";
 import { PcmCallAudioBridge } from "../lib/pcmAudio";
 import { phoneRiskBadgeClass } from "../lib/phonebook";
+import { CompactAudioPlayer } from "../components/CompactAudioPlayer";
 import { PeerAvatar } from "../components/PeerAvatar";
 import { Modal, Select, message } from "../components/ui";
 import type {
@@ -240,6 +241,7 @@ export default function PhonePage() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [listening, setListening] = useState(false);
   const [detailRecord, setDetailRecord] = useState<CallRecordItem | null>(null);
+  const [expandedAudioId, setExpandedAudioId] = useState<number | null>(null);
   const [recheckingPeer, setRecheckingPeer] = useState(false);
 
   const bridgeRef = useRef<PcmCallAudioBridge | null>(null);
@@ -1147,7 +1149,7 @@ export default function PhonePage() {
             </button>
           </div>
 
-          <div className="min-h-0 flex-1 divide-y divide-gray-200/70 overflow-y-auto dark:divide-white/10 lg:max-h-[530px]">
+          <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5 lg:max-h-[530px]">
             {filteredRecords.length === 0 ? (
               <div className="flex h-64 flex-col items-center justify-center text-sm text-gray-400">
                 <CallRegular className="mb-2 text-3xl opacity-40" />
@@ -1157,10 +1159,27 @@ export default function PhonePage() {
               filteredRecords.map((rec) => {
                 const isOutbound = rec.direction === "outbound";
                 const isMissed = !isOutbound && rec.status === "missed";
+                const sum = parseSummaryJson(rec.summaryJson);
+                const hasNotablePeer = Boolean(
+                  rec.peerInfo?.name || (rec.peerInfo?.risk && rec.peerInfo.risk !== "service"),
+                );
+                const isAudioOpen = rec.hasRecording && expandedAudioId === rec.id;
+                const lineHint = [
+                  rec.deviceName || rec.deviceId,
+                  rec.localNumber,
+                  rec.transport === "vowifi" ? "VoWiFi" : "VoLTE",
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+
                 return (
-                  <div key={rec.id} className="py-3 first:pt-1 last:pb-1">
+                  <div
+                    key={rec.id}
+                    onClick={() => setDetailRecord(rec)}
+                    className="group cursor-pointer rounded-xl px-2.5 py-2.5 transition hover:bg-gray-100/70 dark:hover:bg-white/[0.04]"
+                  >
                     <div className="flex items-center justify-between gap-3">
-                      <div className="flex min-w-0 items-center gap-3">
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
                         <div className="relative shrink-0">
                           <PeerAvatar
                             avatarUrl={rec.peerInfo?.avatarUrl}
@@ -1169,7 +1188,13 @@ export default function PhonePage() {
                             fallbackClassName={`bg-gray-100 dark:bg-white/10 ${
                               isMissed ? "text-[#FF3B30] dark:text-[#FF453A]" : "text-gray-500 dark:text-gray-400"
                             }`}
-                            fallback={isOutbound ? <ArrowUpRightRegular className="text-base" /> : <ArrowDownLeftRegular className="text-base" />}
+                            fallback={
+                              isOutbound ? (
+                                <ArrowUpRightRegular className="text-base" />
+                              ) : (
+                                <ArrowDownLeftRegular className="text-base" />
+                              )
+                            }
                           />
                           {rec.peerInfo?.avatarUrl ? (
                             <span
@@ -1177,53 +1202,84 @@ export default function PhonePage() {
                                 isMissed ? "text-[#FF3B30] dark:text-[#FF453A]" : "text-gray-500 dark:text-gray-300"
                               }`}
                             >
-                              {isOutbound ? <ArrowUpRightRegular className="text-[10px]" /> : <ArrowDownLeftRegular className="text-[10px]" />}
+                              {isOutbound ? (
+                                <ArrowUpRightRegular className="text-[10px]" />
+                              ) : (
+                                <ArrowDownLeftRegular className="text-[10px]" />
+                              )}
                             </span>
                           ) : null}
                         </div>
-                        <div className="min-w-0">
+
+                        <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
                             <span
                               className={`truncate text-sm font-semibold tabular-nums ${
-                                isMissed
-                                  ? "text-[#FF3B30] dark:text-[#FF453A]"
-                                  : "text-gray-900 dark:text-white"
+                                isMissed ? "text-[#FF3B30] dark:text-[#FF453A]" : "text-gray-900 dark:text-white"
                               }`}
                             >
                               {rec.peerNumber || t("未知号码")}
                             </span>
-                            {rec.peerInfo?.tag ? (
+                            {hasNotablePeer && rec.peerInfo?.tag ? (
                               <span
-                                className={`inline-flex max-w-[180px] shrink-0 truncate rounded-full px-2 py-0.5 text-[10px] font-medium ${phoneRiskBadgeClass(rec.peerInfo.risk)}`}
+                                className={`inline-flex max-w-[160px] shrink-0 truncate rounded-full px-2 py-0.5 text-[10px] font-medium ${phoneRiskBadgeClass(rec.peerInfo.risk)}`}
                                 title={rec.peerInfo.verdict || rec.peerInfo.tag}
                               >
-                                {rec.peerInfo.tag}
+                                {rec.peerInfo.name || rec.peerInfo.tag}
                               </span>
                             ) : null}
                             {rec.handledBy === "assistant" ? (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/12 px-2 py-0.5 text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-600 dark:text-indigo-300">
                                 <BotRegular className="text-[11px]" />
-                                <span>{t("AI 接听")}</span>
+                                <span>AI</span>
                               </span>
                             ) : null}
-                            {rec.hasRecording ? (
-                              <RecordRegular className="flex-shrink-0 text-xs text-rose-500" title={t("含录音")} />
-                            ) : null}
                           </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-gray-500 tabular-nums dark:text-gray-400">
-                            <span>{rec.deviceName || rec.deviceId}</span>
-                            {rec.localNumber ? <span>· {rec.localNumber}</span> : null}
-                            <span>· {rec.transport === "vowifi" ? "VoWiFi" : "VoLTE"}</span>
-                            {isMissed ? <span className="text-[#FF3B30] dark:text-[#FF453A]">· {t("未接来电")}</span> : null}
+
+                          <div
+                            className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] text-gray-500 tabular-nums dark:text-gray-400"
+                            title={lineHint}
+                          >
+                            {!hasNotablePeer && rec.peerInfo?.tag ? (
+                              <span className="truncate">{rec.peerInfo.tag}</span>
+                            ) : null}
+                            {!hasNotablePeer && rec.peerInfo?.tag ? <span className="text-gray-300 dark:text-gray-600">·</span> : null}
+                            <span className="shrink-0">{rec.deviceName || rec.deviceId}</span>
+                            <span className="text-gray-300 dark:text-gray-600">·</span>
+                            <span className="shrink-0">{rec.transport === "vowifi" ? "VoWiFi" : "VoLTE"}</span>
+                            {isMissed ? (
+                              <>
+                                <span className="text-gray-300 dark:text-gray-600">·</span>
+                                <span className="shrink-0 text-[#FF3B30] dark:text-[#FF453A]">{t("未接来电")}</span>
+                              </>
+                            ) : null}
                           </div>
                         </div>
                       </div>
 
-                      <div className="flex flex-shrink-0 items-center gap-2">
-                        <div className="text-right text-xs text-gray-400 tabular-nums">
-                          <div>{formatRecordTime(rec.startedAt)}</div>
-                          {rec.durationSeconds > 0 ? <div>{formatDuration(rec.durationSeconds)}</div> : null}
+                      <div className="flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                        <div className="mr-1 text-right tabular-nums">
+                          <div className="text-xs text-gray-500 dark:text-gray-300">{formatRecordTime(rec.startedAt)}</div>
+                          {rec.durationSeconds > 0 ? (
+                            <div className="text-[11px] text-gray-400 dark:text-gray-500">
+                              {formatDuration(rec.durationSeconds)}
+                            </div>
+                          ) : null}
                         </div>
+                        {rec.hasRecording ? (
+                          <button
+                            type="button"
+                            onClick={() => setExpandedAudioId((cur) => (cur === rec.id ? null : rec.id))}
+                            className={`flex h-8 w-8 items-center justify-center rounded-full transition ${
+                              isAudioOpen
+                                ? "bg-indigo-500 text-white shadow-sm"
+                                : "text-indigo-500 hover:bg-indigo-500/10 dark:text-indigo-400"
+                            }`}
+                            title={isAudioOpen ? t("收起录音") : t("播放录音")}
+                          >
+                            {isAudioOpen ? <PauseRegular className="text-base" /> : <PlayRegular className="text-base" />}
+                          </button>
+                        ) : null}
                         {rec.peerNumber ? (
                           <button
                             type="button"
@@ -1252,44 +1308,37 @@ export default function PhonePage() {
                       </div>
                     </div>
 
-                    {(() => {
-                      const sum = parseSummaryJson(rec.summaryJson);
-                      if (!sum) return null;
-                      return (
-                        <button
-                          type="button"
-                          onClick={() => setDetailRecord(rec)}
-                          className="mt-2 ml-10 block w-[calc(100%-2.5rem)] rounded-xl border border-indigo-200/70 bg-indigo-50/60 px-3 py-2 text-left text-xs transition hover:bg-indigo-50 dark:border-indigo-500/20 dark:bg-indigo-500/10"
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300">
-                            {sum.category ? <span>[{sum.category}]</span> : null}
-                            {sum.urgency ? <span>紧急度：{sum.urgency}</span> : null}
-                            {sum.caller && sum.caller !== "未说明" ? <span>· {sum.caller}</span> : null}
-                          </div>
-                          {sum.brief || sum.purpose ? (
-                            <div className="mt-0.5 text-gray-700 dark:text-gray-200">{sum.brief || sum.purpose}</div>
+                    {sum ? (
+                      <div className="mt-1.5 pl-12">
+                        <div className="flex items-center gap-1.5 border-l-2 border-indigo-400/50 pl-2.5 text-xs text-gray-600 dark:text-gray-300">
+                          {sum.category ? (
+                            <span className="shrink-0 font-medium text-indigo-600 dark:text-indigo-300">
+                              [{sum.category}]
+                            </span>
+                          ) : null}
+                          <span className="min-w-0 flex-1 truncate">{sum.brief || sum.purpose || t("已由 AI 代接")}</span>
+                          {sum.urgency === "高" ? (
+                            <span className="shrink-0 rounded bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-300">
+                              {t("紧急")}
+                            </span>
                           ) : null}
                           {sum.callback && sum.callback !== "不需要" ? (
-                            <div className="mt-0.5 text-[11px] text-amber-600 dark:text-amber-300">回电：{sum.callback}</div>
+                            <span className="shrink-0 rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-300">
+                              {t("需回电")}
+                            </span>
                           ) : null}
-                        </button>
-                      );
-                    })()}
-                    {rec.hasRecording ? (
-                      <div className="mt-2 ml-10 flex flex-wrap items-center gap-2">
-                        <audio
-                          controls
-                          preload="none"
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {isAudioOpen ? (
+                      <div className="mt-2 pl-12">
+                        <CompactAudioPlayer
                           src={`/api/call-records/${rec.id}/recording`}
-                          className="h-7 flex-1 min-w-[180px]"
+                          downloadUrl={`/api/call-records/${rec.id}/recording?download=1`}
+                          fallbackDuration={rec.durationSeconds}
+                          autoPlay
                         />
-                        <a
-                          href={`/api/call-records/${rec.id}/recording?download=1`}
-                          className="inline-flex items-center gap-1 rounded-full bg-gray-100 px-2.5 py-1 text-[11px] font-medium text-gray-600 transition hover:bg-gray-200 dark:bg-white/10 dark:text-gray-300 dark:hover:bg-white/20"
-                        >
-                          <ArrowDownloadRegular />
-                          <span>WAV</span>
-                        </a>
                       </div>
                     ) : null}
                   </div>
@@ -1302,7 +1351,7 @@ export default function PhonePage() {
       {detailRecord ? (
         <Modal
           open
-          title={`AI 代接详情 · ${detailRecord.peerNumber || t("未知号码")}`}
+          title={`通话详情 · ${detailRecord.peerNumber || t("未知号码")}`}
           onClose={() => setDetailRecord(null)}
         >
           {(() => {
@@ -1310,6 +1359,13 @@ export default function PhonePage() {
             const lines = parseTranscriptJson(detailRecord.transcriptJson);
             return (
               <div className="space-y-4 text-xs">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-500 dark:text-gray-400">
+                  <span>{detailRecord.deviceName || detailRecord.deviceId}</span>
+                  {detailRecord.localNumber ? <span>· 本机 {detailRecord.localNumber}</span> : null}
+                  <span>· {detailRecord.transport === "vowifi" ? "VoWiFi" : "VoLTE"}</span>
+                  <span>· {new Date(detailRecord.startedAt).toLocaleString()}</span>
+                  {detailRecord.durationSeconds > 0 ? <span>· 时长 {formatDuration(detailRecord.durationSeconds)}</span> : null}
+                </div>
                 {(detailRecord.peerInfo?.tag || detailRecord.peerNumber) ? (
                   <div className="flex items-start justify-between gap-3 rounded-xl bg-gray-50/80 p-3 dark:bg-white/[0.04]">
                     <div className="flex min-w-0 items-center gap-3">
@@ -1382,34 +1438,43 @@ export default function PhonePage() {
                     ) : null}
                   </div>
                 ) : null}
+                {detailRecord.hasRecording ? (
+                  <CompactAudioPlayer
+                    src={`/api/call-records/${detailRecord.id}/recording`}
+                    downloadUrl={`/api/call-records/${detailRecord.id}/recording?download=1`}
+                    fallbackDuration={detailRecord.durationSeconds}
+                  />
+                ) : null}
                 {sum ? (
-                  <div className="space-y-1.5 rounded-xl bg-indigo-50/70 p-3 dark:bg-indigo-500/10">
-                    <div><span className="font-semibold">来电身份：</span>{sum.caller}</div>
-                    <div><span className="font-semibold">来电目的：</span>{sum.purpose}</div>
-                    <div><span className="font-semibold">紧急程度：</span>{sum.urgency}</div>
-                    <div><span className="font-semibold">回电建议：</span>{sum.callback}</div>
-                    {sum.error ? <div className="text-rose-500">异常：{sum.error}</div> : null}
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-xl bg-indigo-50/70 p-3 dark:bg-indigo-500/10">
+                    <div><span className="text-gray-500 dark:text-gray-400">来电身份：</span>{sum.caller}</div>
+                    <div><span className="text-gray-500 dark:text-gray-400">紧急程度：</span>{sum.urgency}</div>
+                    <div className="col-span-2"><span className="text-gray-500 dark:text-gray-400">来电目的：</span>{sum.purpose}</div>
+                    <div className="col-span-2"><span className="text-gray-500 dark:text-gray-400">回电建议：</span>{sum.callback}</div>
+                    {sum.error ? <div className="col-span-2 text-rose-500">异常：{sum.error}</div> : null}
                   </div>
                 ) : null}
-                <div className="max-h-72 space-y-2 overflow-y-auto">
-                  {lines.length === 0 ? (
-                    <div className="py-4 text-center text-gray-400">{t("暂无对话记录")}</div>
-                  ) : (
-                    lines.map((l, idx) => (
-                      <div key={idx} className={`flex ${l.role === "assistant" ? "justify-end" : "justify-start"}`}>
-                        <div
-                          className={`max-w-[85%] rounded-2xl px-3 py-2 ${
-                            l.role === "assistant"
-                              ? "bg-indigo-600 text-white"
-                              : "bg-gray-100 text-gray-800 dark:bg-white/10 dark:text-gray-100"
-                          }`}
-                        >
-                          {l.text}
+                {(lines.length > 0 || detailRecord.handledBy === "assistant") ? (
+                  <div className="max-h-72 space-y-2 overflow-y-auto">
+                    {lines.length === 0 ? (
+                      <div className="py-4 text-center text-gray-400">{t("暂无对话记录")}</div>
+                    ) : (
+                      lines.map((l, idx) => (
+                        <div key={idx} className={`flex ${l.role === "assistant" ? "justify-end" : "justify-start"}`}>
+                          <div
+                            className={`max-w-[85%] rounded-2xl px-3 py-2 ${
+                              l.role === "assistant"
+                                ? "bg-indigo-600 text-white"
+                                : "bg-gray-100 text-gray-800 dark:bg-white/10 dark:text-gray-100"
+                            }`}
+                          >
+                            {l.text}
+                          </div>
                         </div>
-                      </div>
-                    ))
-                  )}
-                </div>
+                      ))
+                    )}
+                  </div>
+                ) : null}
               </div>
             );
           })()}
