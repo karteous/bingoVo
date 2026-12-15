@@ -12,8 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.bug.st/serial"
-
 	"vocat/internal/modem"
 )
 
@@ -25,6 +23,14 @@ const (
 	cellularPCMStallTimeout  = 1500 * time.Millisecond
 	cellularPCMMaxRecoveries = 3
 )
+
+var errPCMWriteTimeout = errors.New("cellular PCM serial write timed out")
+
+type pcmSerialPort interface {
+	Read(p []byte) (int, error)
+	Write(p []byte) (int, error)
+	Close() error
+}
 
 // CallMediaSession is a bidirectional 8 kHz mono 16-bit signed PCM stream.
 type CallMediaSession interface {
@@ -41,23 +47,26 @@ type CallMediaHandoff interface {
 }
 
 type cellularCallMedia struct {
-	manager      *Manager
-	deviceID     string
-	nmeaPath     string
-	portMu       sync.RWMutex
-	port         serial.Port
-	readBuf      []byte
-	aligner      pcmAligner
-	writeMu      sync.Mutex
-	closeOnce    sync.Once
-	closedCh     chan struct{}
-	onClose      func()
-	pcmEnabled   bool
-	recoverMu    sync.Mutex
-	recovering   atomic.Bool
-	recoveries   int
-	stallTimeout time.Duration
-	recoverFn    func(context.Context, string) error
+	manager         *Manager
+	deviceID        string
+	nmeaPath        string
+	portMu          sync.RWMutex
+	port            pcmSerialPort
+	readBuf         []byte
+	aligner         pcmAligner
+	writeMu         sync.Mutex
+	writeStallSince time.Time
+	writeTimeouts   int
+	writeOKLogged   bool
+	closeOnce       sync.Once
+	closedCh        chan struct{}
+	onClose         func()
+	pcmEnabled      bool
+	recoverMu       sync.Mutex
+	recovering      atomic.Bool
+	recoveries      int
+	stallTimeout    time.Duration
+	recoverFn       func(context.Context, string) error
 }
 
 // pcmAligner repairs 16-bit sample boundary shifts on USB NMEA PCM streams
@@ -235,14 +244,11 @@ var cellularUSBAudioInitCommands = []string{
 	`AT+QGPSCFG="outport","none"`,
 	"AT+QSIDET=0",
 	"AT+QMIC=0,0",
-	`AT+QAUDCFG="decgain",4096`,
 }
 
 // configureCellularUSBAudio applies best-effort Quectel AT settings before
 // opening the USB NMEA PCM port: silence GPS output on usbnmea, disable
-// sidetone, zero the analog microphone gain to prevent RF/USB hum, and
-// normalize the USB PCM decoder gain (25905 -> 4096, Q12 0 dB) so loud
-// cellular caller speech does not clip inside the modem DSP.
+// sidetone, and zero the analog microphone gain to prevent RF/USB hum.
 func configureCellularUSBAudio(ctx context.Context, exec func(context.Context, string) error) {
 	if exec == nil {
 		return
@@ -252,30 +258,14 @@ func configureCellularUSBAudio(ctx context.Context, exec func(context.Context, s
 	}
 }
 
-func openNMEAPCMPort(nmeaPath string) (serial.Port, error) {
-	port, err := serial.Open(nmeaPath, &serial.Mode{
-		BaudRate: 115200,
-		DataBits: 8,
-		Parity:   serial.NoParity,
-		StopBits: serial.OneStopBit,
-	})
-	if err != nil {
-		return nil, err
-	}
-	_ = port.SetReadTimeout(100 * time.Millisecond)
-	_ = port.ResetInputBuffer()
-	_ = port.ResetOutputBuffer()
-	return port, nil
-}
-
-func (m *cellularCallMedia) currentPort() serial.Port {
+func (m *cellularCallMedia) currentPort() pcmSerialPort {
 	m.portMu.RLock()
 	p := m.port
 	m.portMu.RUnlock()
 	return p
 }
 
-func (m *cellularCallMedia) replacePort(next serial.Port) serial.Port {
+func (m *cellularCallMedia) replacePort(next pcmSerialPort) pcmSerialPort {
 	m.portMu.Lock()
 	old := m.port
 	m.port = next
@@ -310,7 +300,7 @@ func (m *cellularCallMedia) recoverPCMStream(ctx context.Context, reason string)
 		qpcmvState = strings.ReplaceAll(strings.TrimSpace(resp.Text()), "\n", " ")
 	}
 	if m.manager.logger != nil {
-		m.manager.logger.Warn("cellular PCM stream stalled; cycling AT+QPCMV to recover",
+		m.manager.logger.Warn("cellular PCM stream stalled; reopening NMEA port to recover",
 			"category", "call", "device_id", m.deviceID, "reason", reason, "attempt", m.recoveries, "qpcmv", qpcmvState)
 	}
 
@@ -318,15 +308,17 @@ func (m *cellularCallMedia) recoverPCMStream(ctx context.Context, reason string)
 		_ = old.Close()
 	}
 
-	_, _ = m.manager.ExecuteAT(opCtx, m.deviceID, "AT+QPCMV=0")
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-m.closedCh:
 		return io.EOF
-	case <-time.After(80 * time.Millisecond):
+	case <-time.After(50 * time.Millisecond):
 	}
-	_, err := m.manager.ExecuteAT(opCtx, m.deviceID, "AT+QPCMV=1,0")
+	var err error
+	if !strings.Contains(strings.ToUpper(qpcmvState), "+QPCMV: 1,0") {
+		_, err = m.manager.ExecuteAT(opCtx, m.deviceID, "AT+QPCMV=1,0")
+	}
 
 	select {
 	case <-m.closedCh:
@@ -498,10 +490,36 @@ func (m *cellularCallMedia) WritePCM(samples []int16) error {
 		}
 		if err != nil {
 			if m.recovering.Load() || m.currentPort() != port {
+				m.writeStallSince = time.Time{}
+				m.writeTimeouts = 0
+				return nil
+			}
+			if errors.Is(err, errPCMWriteTimeout) {
+				m.writeTimeouts++
+				if m.writeStallSince.IsZero() {
+					m.writeStallSince = time.Now()
+				}
+				elapsed := time.Since(m.writeStallSince)
+				if m.manager != nil && m.manager.logger != nil && (m.writeTimeouts == 1 || m.writeTimeouts%20 == 0) {
+					m.manager.logger.Warn("cellular PCM uplink write timed out; flushed TX buffer",
+						"category", "call", "device_id", m.deviceID, "timeouts", m.writeTimeouts, "elapsed_ms", elapsed.Milliseconds())
+				}
+				if elapsed >= stallTimeout {
+					m.writeStallSince = time.Time{}
+					writeTimer.Stop()
+					m.triggerStallRecovery(context.Background(), "write_stall")
+				}
 				return nil
 			}
 			return err
 		}
+	}
+	m.writeStallSince = time.Time{}
+	m.writeTimeouts = 0
+	if !m.writeOKLogged && m.manager != nil && m.manager.logger != nil {
+		m.writeOKLogged = true
+		m.manager.logger.Info("cellular PCM uplink stream active",
+			"category", "call", "device_id", m.deviceID, "nmea_path", m.nmeaPath)
 	}
 	return nil
 }

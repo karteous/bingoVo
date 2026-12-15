@@ -83,7 +83,7 @@ func (r *wavCallRecorder) AddDownlink(samples []int16) {
 	upAvail := len(r.uplink)
 	usedUp := 0
 	for i, down := range samples {
-		mixed := int32(down)
+		mixed := int32(down) * 3 / 5
 		if i < upAvail {
 			mixed += int32(r.uplink[i])
 			usedUp++
