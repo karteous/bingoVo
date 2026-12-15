@@ -309,9 +309,9 @@ func TestCellularClockLockedUplink(t *testing.T) {
 			t.Fatalf("write[%d] len = %d, want 320", i, len(w))
 		}
 	}
-	// Check gain scaling (0.65 * 10000 = 6500) on non-faded tail sample of write[0]
-	if got := media.writes[0][319]; got != 6500 {
-		t.Fatalf("expected attenuated sample 6500, got %d", got)
+	// Check gain scaling (0.45 * 10000 = 4500) on non-faded tail sample of write[0]
+	if got := media.writes[0][319]; got != 4500 {
+		t.Fatalf("expected attenuated sample 4500, got %d", got)
 	}
 }
 
@@ -377,8 +377,8 @@ func TestCellularMediaLoopPreservesUplinkUntilReadResumes(t *testing.T) {
 	if len(media.writes) != 2 {
 		t.Fatalf("expected 2 writes after delayed ReadPCM resumes, got %d", len(media.writes))
 	}
-	if got := media.writes[0][319]; got != 6500 {
-		t.Fatalf("expected AI speech preserved and played on first resumed frame (6500), got %d", got)
+	if got := media.writes[0][319]; got != 4500 {
+		t.Fatalf("expected AI speech preserved and played on first resumed frame (4500), got %d", got)
 	}
 }
 

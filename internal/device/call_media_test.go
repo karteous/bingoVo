@@ -300,3 +300,14 @@ func TestCellularCallMediaWritePacingPreventsBurst(t *testing.T) {
 		t.Fatalf("expected 3 paced writes (>=45ms), took %v", elapsed)
 	}
 }
+
+func TestHasActiveVoiceCLCC(t *testing.T) {
+	dataOnly := "+CLCC: 1,1,0,1,0,\"\",128\n+CLCC: 2,1,0,1,0,\"\",128\nOK"
+	if hasActiveVoiceCLCC(dataOnly) {
+		t.Fatalf("expected mode=1 data bearers not to count as active voice call")
+	}
+	withVoice := "+CLCC: 1,1,0,1,0,\"\",128\n+CLCC: 3,1,0,0,0,\"13148325767\",129\nOK"
+	if !hasActiveVoiceCLCC(withVoice) {
+		t.Fatalf("expected mode=0 voice call to return true")
+	}
+}

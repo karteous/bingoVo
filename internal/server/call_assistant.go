@@ -1472,18 +1472,19 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 				return
 			}
 			rxFrames.Add(1)
+			scaled := scalePCM16(samples, 9, 20)
 			if c.recorder != nil {
-				c.recorder.AddDownlink(samples)
+				c.recorder.AddDownlink(scaled)
 			}
-			c.pushCallerFrames(samples)
+			c.pushCallerFrames(scaled)
 			select {
-			case txCh <- cellularTxTick{n: len(samples), caller: samples}:
+			case txCh <- cellularTxTick{n: len(scaled), caller: scaled}:
 			default:
 			}
 		}
 	}()
 
-	shaper := newUplinkShaper(c, 0.65)
+	shaper := newUplinkShaper(c, 0.45)
 	loggedWriteErr := false
 
 	for {
@@ -1512,6 +1513,17 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 			}
 		}
 	}
+}
+
+func scalePCM16(samples []int16, num, den int) []int16 {
+	if len(samples) == 0 || den == 0 {
+		return samples
+	}
+	out := make([]int16, len(samples))
+	for i, s := range samples {
+		out[i] = int16(int32(s) * int32(num) / int32(den))
+	}
+	return out
 }
 
 func (c *assistantCallSession) isCallStillActive() bool {

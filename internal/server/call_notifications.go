@@ -155,6 +155,17 @@ func shouldSuppressDuplicateCall(key string, now time.Time, window time.Duration
 	return false
 }
 
+func clearCallDeduplicationForDevice(deviceID string) {
+	prefix := deviceID + ":"
+	callDeduplicationMu.Lock()
+	for k := range callDeduplicationMap {
+		if strings.HasPrefix(k, prefix) {
+			delete(callDeduplicationMap, k)
+		}
+	}
+	callDeduplicationMu.Unlock()
+}
+
 // NotifyIncomingCall delivers an incoming call alert to all configured notification channels.
 func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCallNotification) {
 	if ctx == nil {
@@ -518,7 +529,11 @@ func (s *Server) pollCellularCalls(ctx context.Context) {
 			continue
 		}
 		calls := parseCLCC(response)
+		hasVoiceCall := false
 		for _, call := range calls {
+			if mode, _ := call["mode"].(int); mode == 0 {
+				hasVoiceCall = true
+			}
 			if isIncomingVoiceCLCC(call) {
 				caller, _ := call["number"].(string)
 				if caller == "" {
@@ -541,7 +556,34 @@ func (s *Server) pollCellularCalls(ctx context.Context) {
 				})
 			}
 		}
+		if !hasVoiceCall {
+			s.ensureIdleCellularAudioPrepared(ctx, physicalID)
+		}
 	}
+}
+
+func (s *Server) ensureIdleCellularAudioPrepared(ctx context.Context, physicalID string) {
+	if s == nil || s.devices == nil || strings.TrimSpace(physicalID) == "" {
+		return
+	}
+	preparer, ok := s.devices.(CellularCallAudioPreparer)
+	if !ok {
+		return
+	}
+	s.preparedAudioMu.Lock()
+	if s.preparedAudio == nil {
+		s.preparedAudio = make(map[string]bool)
+	}
+	if s.preparedAudio[physicalID] {
+		s.preparedAudioMu.Unlock()
+		return
+	}
+	s.preparedAudio[physicalID] = true
+	s.preparedAudioMu.Unlock()
+
+	prepCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	preparer.PrepareCellularCallAudio(prepCtx, physicalID)
 }
 
 func isIncomingVoiceCLCC(call map[string]any) bool {

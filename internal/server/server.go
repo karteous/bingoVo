@@ -127,6 +127,8 @@ type Server struct {
 	callAssistant             *callAssistantManager
 	callRecordMu              sync.Mutex
 	activeCallRecords         map[string]activeCallRecordInfo
+	preparedAudioMu           sync.Mutex
+	preparedAudio             map[string]bool
 }
 
 type activeCallRecordInfo struct {
@@ -160,6 +162,7 @@ func (s *Server) getActiveCallRecord(deviceID string) (activeCallRecordInfo, boo
 }
 
 func (s *Server) clearActiveCallRecord(deviceID string, recordID int64) {
+	clearCallDeduplicationForDevice(deviceID)
 	if s == nil {
 		return
 	}

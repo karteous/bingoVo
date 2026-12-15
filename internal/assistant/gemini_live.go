@@ -437,7 +437,7 @@ func geminiSetupPayload(cfg Config, prompt string) map[string]any {
 			"realtimeInputConfig": map[string]any{
 				"automaticActivityDetection": map[string]any{
 					"disabled":                 false,
-					"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+					"startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
 					"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
 					"prefixPaddingMs":          120,
 					"silenceDurationMs":        600,

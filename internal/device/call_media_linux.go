@@ -194,6 +194,7 @@ func (p *linuxPCMPort) Close() error {
 	if fd < 0 {
 		return nil
 	}
+	_ = unix.IoctlSetInt(fd, unix.TCFLSH, unix.TCIOFLUSH)
 	if err := unix.Close(fd); err != nil && !errors.Is(err, syscall.EBADF) {
 		return err
 	}

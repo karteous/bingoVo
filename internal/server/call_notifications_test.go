@@ -184,3 +184,26 @@ func TestNotifyIncomingCallSkipsActiveNonRingingCall(t *testing.T) {
 		t.Fatalf("expected 0 inserted call records for active non-ringing CLCC poll, got %d (%+v)", len(records), records)
 	}
 }
+
+func TestClearCallDeduplicationForDeviceAllowsImmediateRedial(t *testing.T) {
+	now := time.Now().UTC()
+	if shouldSuppressDuplicateCall("ec20:13148325767", now, callDeduplicationWindow) {
+		t.Fatal("first call should not be suppressed")
+	}
+	if shouldSuppressDuplicateCall("other:13148325767", now, callDeduplicationWindow) {
+		t.Fatal("other device call should not be suppressed")
+	}
+	if !shouldSuppressDuplicateCall("ec20:13148325767", now.Add(5*time.Second), callDeduplicationWindow) {
+		t.Fatal("redial before hangup cleanup should be suppressed")
+	}
+
+	clearCallDeduplicationForDevice("ec20")
+	if shouldSuppressDuplicateCall("ec20:13148325767", now.Add(8*time.Second), callDeduplicationWindow) {
+		t.Fatal("redial after clearCallDeduplicationForDevice should not be suppressed")
+	}
+	if !shouldSuppressDuplicateCall("other:13148325767", now.Add(8*time.Second), callDeduplicationWindow) {
+		t.Fatal("other device deduplication should remain intact")
+	}
+	clearCallDeduplicationForDevice("ec20")
+	clearCallDeduplicationForDevice("other")
+}

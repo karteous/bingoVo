@@ -152,14 +152,14 @@ func (manager *Manager) PrepareCellularCallAudio(ctx context.Context, id string)
 	if candidate.HardwareKind == "pcsc" || modem.ChipsetForCandidate(candidate) == modem.ChipsetZXIC || findNMEAPortPath(candidate) == "" {
 		return
 	}
-	configureCellularUSBAudio(ctx, func(execCtx context.Context, cmd string) error {
-		_, err := manager.ExecuteAT(execCtx, id, cmd)
-		return err
-	})
 	if resp, qErr := manager.ExecuteAT(ctx, id, "AT+QPCMV?"); qErr == nil &&
 		strings.Contains(strings.ToUpper(resp.Text()), "+QPCMV: 1,0") {
 		return
 	}
+	configureCellularUSBAudio(ctx, func(execCtx context.Context, cmd string) error {
+		_, err := manager.ExecuteAT(execCtx, id, cmd)
+		return err
+	})
 	_, _ = manager.ExecuteAT(ctx, id, "AT+QPCMV=1,0")
 	select {
 	case <-ctx.Done():
@@ -211,7 +211,6 @@ func (manager *Manager) OpenCellularCallMedia(ctx context.Context, id string) (C
 
 	port, err := openNMEAPCMPort(nmeaPath)
 	if err != nil {
-		_, _ = manager.ExecuteAT(context.Background(), id, "AT+QPCMV=0")
 		return nil, fmt.Errorf("open NMEA PCM audio port %s: %w", nmeaPath, err)
 	}
 
@@ -298,7 +297,7 @@ func (m *cellularCallMedia) recoverPCMStream(ctx context.Context, reason string)
 	defer cancel()
 
 	if resp, err := m.manager.ExecuteAT(opCtx, m.deviceID, "AT+CLCC"); err == nil && resp.OK() {
-		if !strings.Contains(strings.ToUpper(resp.Text()), "+CLCC:") {
+		if !hasActiveVoiceCLCC(resp.Text()) {
 			return io.EOF
 		}
 	}
@@ -565,21 +564,21 @@ func (m *cellularCallMedia) closePortOnly() error {
 	return closeErr
 }
 
+func hasActiveVoiceCLCC(text string) bool {
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		idx := strings.Index(strings.ToUpper(line), "+CLCC:")
+		if idx < 0 {
+			continue
+		}
+		fields := strings.Split(line[idx+len("+CLCC:"):], ",")
+		if len(fields) >= 4 && strings.TrimSpace(fields[3]) == "0" {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *cellularCallMedia) Close() error {
-	var closeErr error
-	m.closeOnce.Do(func() {
-		close(m.closedCh)
-		if p := m.replacePort(nil); p != nil {
-			closeErr = p.Close()
-		}
-		if m.pcmEnabled && m.manager != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_, _ = m.manager.ExecuteAT(ctx, m.deviceID, "AT+QPCMV=0")
-			cancel()
-		}
-		if m.onClose != nil {
-			m.onClose()
-		}
-	})
-	return closeErr
+	return m.closePortOnly()
 }
