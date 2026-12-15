@@ -257,6 +257,7 @@ func (f *fakeCellularMedia) ReadPCM(ctx context.Context) ([]int16, error) {
 	if n > f.maxRead {
 		return nil, io.EOF
 	}
+	time.Sleep(5 * time.Millisecond)
 	frame := make([]int16, 320)
 	for i := range frame {
 		frame[i] = 100
@@ -335,6 +336,7 @@ func (f *delayedResumeCellularMedia) ReadPCM(ctx context.Context) ([]int16, erro
 	if n > 2 {
 		return nil, io.EOF
 	}
+	time.Sleep(5 * time.Millisecond)
 	frame := make([]int16, 320)
 	for i := range frame {
 		frame[i] = 100
@@ -378,6 +380,75 @@ func TestCellularMediaLoopPreservesUplinkUntilReadResumes(t *testing.T) {
 	if got := media.writes[0][319]; got != 6500 {
 		t.Fatalf("expected AI speech preserved and played on first resumed frame (6500), got %d", got)
 	}
+}
+
+type slowWriteCellularMedia struct {
+	mu          sync.Mutex
+	reads       int
+	unblockTx   chan struct{}
+	allReadDone chan struct{}
+}
+
+func (f *slowWriteCellularMedia) ReadPCM(ctx context.Context) ([]int16, error) {
+	f.mu.Lock()
+	f.reads++
+	n := f.reads
+	f.mu.Unlock()
+	if n <= 5 {
+		if n == 5 {
+			defer close(f.allReadDone)
+		}
+		frame := make([]int16, 320)
+		for i := range frame {
+			frame[i] = int16(n * 100)
+		}
+		return frame, nil
+	}
+	select {
+	case <-f.unblockTx:
+		return nil, io.EOF
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (f *slowWriteCellularMedia) WritePCM([]int16) error {
+	<-f.unblockTx
+	return nil
+}
+
+func TestCellularMediaLoopReadNotBlockedByStalledWrite(t *testing.T) {
+	media := &slowWriteCellularMedia{
+		unblockTx:   make(chan struct{}),
+		allReadDone: make(chan struct{}),
+	}
+	sess := newAssistantCallSession(nil, "dev1", "dev1", 0, "10086", "cellular", media, nil, nil, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sess.wg.Add(1)
+	go sess.runCellularMediaLoop(ctx, cancel)
+
+	select {
+	case <-media.allReadDone:
+	case <-time.After(1 * time.Second):
+		close(media.unblockTx)
+		t.Fatal("ReadPCM was blocked by stalled WritePCM")
+	}
+
+	// Each 40 ms ReadPCM frame (320 samples) is sliced into two 20 ms frames for assistant.talk.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for len(sess.Frames()) < 10 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(sess.Frames()); got != 10 {
+		close(media.unblockTx)
+		t.Fatalf("expected all 10 caller frames (5x40ms) delivered despite stalled WritePCM, got %d", got)
+	}
+
+	close(media.unblockTx)
+	<-sess.done
+	sess.wg.Wait()
 }
 
 func TestFormatYakPeerDisplay(t *testing.T) {

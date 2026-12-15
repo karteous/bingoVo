@@ -1422,6 +1422,11 @@ func (c *assistantCallSession) start() {
 	}()
 }
 
+type cellularTxTick struct {
+	n      int
+	caller []int16
+}
+
 func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel context.CancelFunc) {
 	defer c.wg.Done()
 	if cancel != nil {
@@ -1429,11 +1434,11 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 	}
 	defer c.stopOnly()
 
-	rxCh := make(chan []int16, 4)
+	txCh := make(chan cellularTxTick, 2)
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer close(rxCh)
+		defer close(txCh)
 		for {
 			select {
 			case <-c.done:
@@ -1444,12 +1449,13 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 			if err != nil {
 				return
 			}
+			if c.recorder != nil {
+				c.recorder.AddDownlink(samples)
+			}
+			c.pushCallerFrames(samples)
 			select {
-			case rxCh <- samples:
-			case <-c.done:
-				return
-			case <-ctx.Done():
-				return
+			case txCh <- cellularTxTick{n: len(samples), caller: samples}:
+			default:
 			}
 		}
 	}()
@@ -1461,20 +1467,15 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 		select {
 		case <-c.done:
 			return
-		case samples, ok := <-rxCh:
+		case tick, ok := <-txCh:
 			if !ok {
 				return
 			}
-			if c.recorder != nil {
-				c.recorder.AddDownlink(samples)
-			}
-			c.pushCallerFrames(samples)
-
-			toWrite := shaper.next(len(samples))
+			toWrite := shaper.next(tick.n)
 			if c.recorder != nil {
 				c.recorder.AddUplink(toWrite)
 			}
-			c.broadcastListen(toWrite, samples)
+			c.broadcastListen(toWrite, tick.caller)
 			if err := c.media.WritePCM(toWrite); err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
 					return

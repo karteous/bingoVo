@@ -57,7 +57,7 @@ type cellularCallMedia struct {
 	recovering   atomic.Bool
 	recoveries   int
 	stallTimeout time.Duration
-	recoverFn    func(context.Context) error
+	recoverFn    func(context.Context, string) error
 }
 
 // pcmAligner repairs 16-bit sample boundary shifts on USB NMEA PCM streams
@@ -235,14 +235,14 @@ var cellularUSBAudioInitCommands = []string{
 	`AT+QGPSCFG="outport","none"`,
 	"AT+QSIDET=0",
 	"AT+QMIC=0,0",
-	`AT+QAUDCFG="decgain",8192`,
+	`AT+QAUDCFG="decgain",4096`,
 }
 
 // configureCellularUSBAudio applies best-effort Quectel AT settings before
 // opening the USB NMEA PCM port: silence GPS output on usbnmea, disable
 // sidetone, zero the analog microphone gain to prevent RF/USB hum, and
-// normalize the USB PCM decoder gain (25905 -> 8192, 0 dB) so loud cellular
-// caller speech does not clip inside the modem DSP.
+// normalize the USB PCM decoder gain (25905 -> 4096, Q12 0 dB) so loud
+// cellular caller speech does not clip inside the modem DSP.
 func configureCellularUSBAudio(ctx context.Context, exec func(context.Context, string) error) {
 	if exec == nil {
 		return
@@ -283,7 +283,7 @@ func (m *cellularCallMedia) replacePort(next serial.Port) serial.Port {
 	return old
 }
 
-func (m *cellularCallMedia) recoverPCMStream(ctx context.Context) error {
+func (m *cellularCallMedia) recoverPCMStream(ctx context.Context, reason string) error {
 	if m.manager == nil || m.nmeaPath == "" {
 		return nil
 	}
@@ -311,14 +311,12 @@ func (m *cellularCallMedia) recoverPCMStream(ctx context.Context) error {
 	}
 	if m.manager.logger != nil {
 		m.manager.logger.Warn("cellular PCM stream stalled; cycling AT+QPCMV to recover",
-			"category", "call", "device_id", m.deviceID, "attempt", m.recoveries, "qpcmv", qpcmvState)
+			"category", "call", "device_id", m.deviceID, "reason", reason, "attempt", m.recoveries, "qpcmv", qpcmvState)
 	}
 
-	m.writeMu.Lock()
 	if old := m.replacePort(nil); old != nil {
 		_ = old.Close()
 	}
-	m.writeMu.Unlock()
 
 	_, _ = m.manager.ExecuteAT(opCtx, m.deviceID, "AT+QPCMV=0")
 	select {
@@ -340,30 +338,27 @@ func (m *cellularCallMedia) recoverPCMStream(ctx context.Context) error {
 	if openErr != nil {
 		if m.manager.logger != nil {
 			m.manager.logger.Warn("reopen NMEA PCM port after stall failed",
-				"category", "call", "device_id", m.deviceID, "attempt", m.recoveries, "error", openErr)
+				"category", "call", "device_id", m.deviceID, "reason", reason, "attempt", m.recoveries, "error", openErr)
 		}
 		return openErr
 	}
 
-	m.writeMu.Lock()
 	select {
 	case <-m.closedCh:
-		m.writeMu.Unlock()
 		_ = newPort.Close()
 		return io.EOF
 	default:
 		m.replacePort(newPort)
-		m.writeMu.Unlock()
 	}
 
 	if m.manager.logger != nil {
 		m.manager.logger.Info("cellular PCM stream recovered",
-			"category", "call", "device_id", m.deviceID, "attempt", m.recoveries, "qpcmv_err", err)
+			"category", "call", "device_id", m.deviceID, "reason", reason, "attempt", m.recoveries, "qpcmv_err", err)
 	}
 	return nil
 }
 
-func (m *cellularCallMedia) triggerStallRecovery(ctx context.Context) {
+func (m *cellularCallMedia) triggerStallRecovery(ctx context.Context, reason string) {
 	select {
 	case <-m.closedCh:
 		return
@@ -378,7 +373,7 @@ func (m *cellularCallMedia) triggerStallRecovery(ctx context.Context) {
 	}
 	m.recoveries++
 	m.recovering.Store(true)
-	recErr := m.recoverFn(ctx)
+	recErr := m.recoverFn(ctx, reason)
 	m.recovering.Store(false)
 	m.recoverMu.Unlock()
 
@@ -394,7 +389,7 @@ func (m *cellularCallMedia) ReadPCM(ctx context.Context) ([]int16, error) {
 		stallTimeout = cellularPCMStallTimeout
 	}
 	stallTimer := time.AfterFunc(stallTimeout, func() {
-		m.triggerStallRecovery(ctx)
+		m.triggerStallRecovery(ctx, "read_stall")
 	})
 	defer stallTimer.Stop()
 
@@ -486,14 +481,23 @@ func (m *cellularCallMedia) WritePCM(samples []int16) error {
 	if port == nil {
 		return nil
 	}
+	stallTimeout := m.stallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = cellularPCMStallTimeout
+	}
+	writeTimer := time.AfterFunc(stallTimeout, func() {
+		m.triggerStallRecovery(context.Background(), "write_stall")
+	})
+	defer writeTimer.Stop()
 	written := 0
 	for written < len(buf) {
 		n, err := port.Write(buf[written:])
 		if n > 0 {
 			written += n
+			writeTimer.Reset(stallTimeout)
 		}
 		if err != nil {
-			if m.currentPort() != port {
+			if m.recovering.Load() || m.currentPort() != port {
 				return nil
 			}
 			return err
