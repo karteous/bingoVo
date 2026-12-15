@@ -296,7 +296,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				if line.Queued() > 0 {
 					lastQueuedAt = now
 				}
-				if (line.Queued() > 0 || (!lastQueuedAt.IsZero() && now.Sub(lastQueuedAt) < echoTail)) && level < 3800 {
+				if (line.Queued() > 0 || (!lastQueuedAt.IsZero() && now.Sub(lastQueuedAt) < echoTail)) && level < 2200 {
 					frame = attenuatePCM(frame, 0.02)
 				}
 				if upsample {

@@ -542,3 +542,14 @@ func TestPCMHighPassFiltersPlosivePreservesSpeech(t *testing.T) {
 		t.Fatalf("expected 1000 Hz speech preserved above 8500, got %d", speechPeak)
 	}
 }
+
+func TestSoftLimitPCM16CompressesSpikesCleanly(t *testing.T) {
+	in := []int16{1000, -5000, 8000, 11000, -14000, 30000, -30000}
+	out := softLimitPCM16(in, 8000, 12000)
+	want := []int16{1000, -5000, 8000, 9000, -10000, 12000, -12000}
+	for i := range want {
+		if out[i] != want[i] {
+			t.Fatalf("out[%d] = %d, want %d", i, out[i], want[i])
+		}
+	}
+}
