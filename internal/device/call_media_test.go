@@ -311,3 +311,24 @@ func TestHasActiveVoiceCLCC(t *testing.T) {
 		t.Fatalf("expected mode=0 voice call to return true")
 	}
 }
+
+func TestCellularCallMediaWritePacingScalesWithFrameSize(t *testing.T) {
+	port := &fakeSerialPort{}
+	m := &cellularCallMedia{
+		deviceID:         "ec20",
+		port:             port,
+		closedCh:         make(chan struct{}),
+		minWriteInterval: 40 * time.Millisecond,
+	}
+	frame20ms := make([]int16, 160) // 20 ms @ 8 kHz (e.g. YakPhone RTP) -> scaled min interval 20 ms
+	start := time.Now()
+	for i := range 3 {
+		if err := m.WritePCM(frame20ms); err != nil {
+			t.Fatalf("WritePCM[%d] failed: %v", i, err)
+		}
+	}
+	elapsed := time.Since(start)
+	if elapsed < 35*time.Millisecond || elapsed >= 80*time.Millisecond {
+		t.Fatalf("expected 3 paced 20ms writes (~40ms total, <80ms), took %v", elapsed)
+	}
+}

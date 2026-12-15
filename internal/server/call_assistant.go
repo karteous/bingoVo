@@ -1460,6 +1460,7 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 	go func() {
 		defer c.wg.Done()
 		defer close(txCh)
+		var downHPF pcmHighPass
 		for {
 			select {
 			case <-c.done:
@@ -1472,7 +1473,7 @@ func (c *assistantCallSession) runCellularMediaLoop(ctx context.Context, cancel 
 				return
 			}
 			rxFrames.Add(1)
-			scaled := scalePCM16(samples, 9, 20)
+			scaled := downHPF.process(scalePCM16(samples, 9, 20))
 			if c.recorder != nil {
 				c.recorder.AddDownlink(scaled)
 			}
@@ -1522,6 +1523,31 @@ func scalePCM16(samples []int16, num, den int) []int16 {
 	out := make([]int16, len(samples))
 	for i, s := range samples {
 		out[i] = int16(int32(s) * int32(num) / int32(den))
+	}
+	return out
+}
+
+type pcmHighPass struct {
+	prevIn  float64
+	prevOut float64
+}
+
+// process removes DC offset and low-frequency (<150 Hz) plosive/mic-thump noise
+// at 8 kHz while preserving the 300-3400 Hz telephone speech band.
+func (f *pcmHighPass) process(samples []int16) []int16 {
+	const alpha = 0.89
+	out := make([]int16, len(samples))
+	for i, s := range samples {
+		x := float64(s)
+		y := alpha * (f.prevOut + x - f.prevIn)
+		f.prevIn = x
+		f.prevOut = y
+		if y > 32767 {
+			y = 32767
+		} else if y < -32768 {
+			y = -32768
+		}
+		out[i] = int16(y)
 	}
 	return out
 }

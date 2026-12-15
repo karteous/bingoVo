@@ -277,7 +277,7 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 		var up upsampler
 		var batch []byte
 		upsample := format.in != lineRate
-		const echoTail = 550 * time.Millisecond
+		const echoTail = 750 * time.Millisecond
 		var lastQueuedAt time.Time
 		n := 0
 		for {
@@ -292,12 +292,12 @@ func talk(ctx context.Context, cfg Config, ss *session, line Line) (usage Usage,
 				loudness.Add(int64(level))
 				now := time.Now()
 				lastFrame.Store(now.UnixNano())
-				// 半双工回声抑制：AI 正在播放及其后 550ms VoLTE RTT 尾音窗口内，对未大声插话的回声/底噪做深度衰减
+				// 半双工回声抑制：AI 正在播放及其后 750ms VoLTE RTT 尾音窗口内，对未大声插话的回声/底噪做深度衰减
 				if line.Queued() > 0 {
 					lastQueuedAt = now
 				}
-				if (line.Queued() > 0 || (!lastQueuedAt.IsZero() && now.Sub(lastQueuedAt) < echoTail)) && level < 2800 {
-					frame = attenuatePCM(frame, 0.05)
+				if (line.Queued() > 0 || (!lastQueuedAt.IsZero() && now.Sub(lastQueuedAt) < echoTail)) && level < 3800 {
+					frame = attenuatePCM(frame, 0.02)
 				}
 				if upsample {
 					frame = up.process(frame)

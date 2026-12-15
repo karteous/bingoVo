@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -501,4 +502,43 @@ func itoa64(v int64) string {
 		b, _ := json.Marshal(v)
 		return b
 	}())))
+}
+
+func TestPCMHighPassFiltersPlosivePreservesSpeech(t *testing.T) {
+	const sr = 8000.0
+	const n = 1600 // 200 ms
+
+	low := make([]int16, n)
+	speech := make([]int16, n)
+	for i := range n {
+		low[i] = int16(10000 * math.Sin(2*math.Pi*25*float64(i)/sr))
+		speech[i] = int16(10000 * math.Sin(2*math.Pi*1000*float64(i)/sr))
+	}
+
+	var f1 pcmHighPass
+	outLow := f1.process(low)
+	var f2 pcmHighPass
+	outSpeech := f2.process(speech)
+
+	peakAfter := func(s []int16) int {
+		peak := 0
+		for _, v := range s[n/2:] {
+			if v < 0 {
+				v = -v
+			}
+			if int(v) > peak {
+				peak = int(v)
+			}
+		}
+		return peak
+	}
+
+	lowPeak := peakAfter(outLow)
+	speechPeak := peakAfter(outSpeech)
+	if lowPeak > 3000 {
+		t.Fatalf("expected 25 Hz plosive attenuated below 3000, got %d", lowPeak)
+	}
+	if speechPeak < 8500 {
+		t.Fatalf("expected 1000 Hz speech preserved above 8500, got %d", speechPeak)
+	}
 }

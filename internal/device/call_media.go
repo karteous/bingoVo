@@ -477,7 +477,8 @@ func (m *cellularCallMedia) WritePCM(samples []int16) error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
 	if m.minWriteInterval > 0 && !m.lastWriteAt.IsZero() {
-		if wait := m.minWriteInterval - time.Since(m.lastWriteAt); wait > 0 {
+		minInterval := m.minWriteInterval * time.Duration(len(samples)) / cellularPCMFrameSamples
+		if wait := minInterval - time.Since(m.lastWriteAt); wait > 0 {
 			timer := time.NewTimer(wait)
 			select {
 			case <-m.closedCh:
