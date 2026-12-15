@@ -137,9 +137,9 @@ func TestCheckAndUpdateFromTarGz(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case strings.Contains(r.URL.Path, "/commits/main"):
-			_ = json.NewEncoder(w).Encode(map[string]string{"sha": "abcdef1234567890"})
-		case strings.Contains(r.URL.Path, "/tar.gz/"):
+		case strings.HasSuffix(r.URL.Path, "/commits"):
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"sha": "abcdef1234567890"}})
+		case strings.Contains(r.URL.Path, "/tar.gz/abcdef1234567890"):
 			_, _ = w.Write(tarBuf.Bytes())
 		case strings.HasSuffix(r.URL.Path, "/phone.dat"):
 			_, _ = w.Write(rawDat)

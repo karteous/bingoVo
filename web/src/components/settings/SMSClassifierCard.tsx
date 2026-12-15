@@ -23,6 +23,8 @@ import { CardDecor, CardIcon, CardTitle } from "./Cards";
 import { PasswordInput } from "./controls";
 
 const PRESETS: Array<{ label: string; provider: "openai" | "anthropic"; baseUrl: string; model: string }> = [
+  { label: "Google Gemini", provider: "openai", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
+  { label: "Agnes AI", provider: "openai", baseUrl: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash" },
   { label: "阿里云百炼（北京）", provider: "openai", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
   { label: "阿里云百炼（新加坡）", provider: "openai", baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
   { label: "DeepSeek", provider: "openai", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },

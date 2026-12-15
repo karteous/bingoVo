@@ -117,19 +117,19 @@ func CheckAndUpdate(ctx context.Context, cfg UpdateConfig, force bool) (UpdateRe
 	}
 
 	client := &http.Client{Timeout: 45 * time.Second}
-	rev, err := fetchLatestRevision(ctx, client, cfg)
+	fullSHA, shortSHA, err := fetchLatestRevision(ctx, client, cfg)
 	if err != nil {
 		return UpdateResult{}, err
 	}
 
 	vcardsUpdated := false
 	cur := CurrentStatus()
-	if force || cur.Revision == "" || !strings.EqualFold(cur.Revision, rev) {
-		tarURL := fmt.Sprintf("%s/%s/tar.gz/%s", githubCodeloadBase, cfg.Repo, rev)
+	if force || cur.Revision == "" || !strings.EqualFold(cur.Revision, shortSHA) {
+		tarURL := fmt.Sprintf("%s/%s/tar.gz/%s", githubCodeloadBase, cfg.Repo, fullSHA)
 		if cfg.MirrorURL != "" {
 			tarURL = cfg.MirrorURL + "/" + tarURL
 		}
-		rawJSON, logos, err := downloadAndBuild(ctx, client, tarURL, cfg.Repo, rev)
+		rawJSON, logos, err := downloadAndBuild(ctx, client, tarURL, cfg.Repo, shortSHA)
 		if err != nil {
 			return UpdateResult{}, err
 		}
@@ -215,35 +215,38 @@ func UpdatePhoneDat(ctx context.Context, cfg UpdateConfig, force bool) (bool, er
 	return true, nil
 }
 
-func fetchLatestRevision(ctx context.Context, client *http.Client, cfg UpdateConfig) (string, error) {
-	apiURL := fmt.Sprintf("%s/repos/%s/commits/main", githubAPIBase, cfg.Repo)
+func fetchLatestRevision(ctx context.Context, client *http.Client, cfg UpdateConfig) (string, string, error) {
+	apiURL := fmt.Sprintf("%s/repos/%s/commits?per_page=1", githubAPIBase, cfg.Repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "bingoVo-phonebook-updater")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("检查黄页版本失败：%w", err)
+		return "", "", fmt.Errorf("检查黄页版本失败：%w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", fmt.Errorf("检查黄页版本返回 HTTP %d：%s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", "", fmt.Errorf("检查黄页版本返回 HTTP %d：%s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	var commit struct {
+	var commits []struct {
 		SHA string `json:"sha"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&commit); err != nil {
-		return "", fmt.Errorf("解析版本信息失败：%w", err)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&commits); err != nil {
+		return "", "", fmt.Errorf("解析版本信息失败：%w", err)
 	}
-	sha := strings.TrimSpace(commit.SHA)
+	if len(commits) == 0 {
+		return "", "", errors.New("上游未返回任何提交记录")
+	}
+	sha := strings.TrimSpace(commits[0].SHA)
 	if len(sha) < 7 {
-		return "", errors.New("上游返回了无效的提交哈希")
+		return "", "", errors.New("上游返回了无效的提交哈希")
 	}
-	return sha[:7], nil
+	return sha, sha[:7], nil
 }
 
 func downloadAndBuild(ctx context.Context, client *http.Client, tarURL, repo, rev string) ([]byte, map[string][]byte, error) {
