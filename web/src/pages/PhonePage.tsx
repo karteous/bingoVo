@@ -1164,8 +1164,9 @@ export default function PhonePage() {
                   rec.peerInfo?.name || (rec.peerInfo?.risk && rec.peerInfo.risk !== "service"),
                 );
                 const isAudioOpen = rec.hasRecording && expandedAudioId === rec.id;
+                const deviceLabel = rec.deviceName || rec.deviceId;
                 const lineHint = [
-                  rec.deviceName || rec.deviceId,
+                  deviceLabel,
                   rec.localNumber,
                   rec.transport === "vowifi" ? "VoWiFi" : "VoLTE",
                 ]
@@ -1178,10 +1179,6 @@ export default function PhonePage() {
                     : !hasNotablePeer
                       ? rec.peerInfo?.tag || ""
                       : "";
-                const subItems = [
-                  geoText,
-                  devices.length > 1 ? rec.deviceName || rec.deviceId : "",
-                ].filter(Boolean);
 
                 return (
                   <div
@@ -1191,33 +1188,43 @@ export default function PhonePage() {
                   >
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex min-w-0 flex-1 items-center gap-3">
-                        <div className="relative shrink-0">
-                          <PeerAvatar
-                            avatarUrl={rec.peerInfo?.avatarUrl}
-                            alt={rec.peerInfo?.name || rec.peerNumber}
-                            sizeClass="h-9 w-9"
-                            fallbackClassName={`bg-gray-100 dark:bg-white/10 ${
-                              isMissed ? "text-[#FF3B30] dark:text-[#FF453A]" : "text-gray-500 dark:text-gray-400"
-                            }`}
-                            fallback={
-                              isOutbound ? (
-                                <ArrowUpRightRegular className="text-base" />
-                              ) : (
-                                <ArrowDownLeftRegular className="text-base" />
-                              )
-                            }
-                          />
-                          {rec.peerInfo?.avatarUrl ? (
-                            <span
-                              className={`absolute -right-0.5 -bottom-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-white ring-1 ring-black/10 dark:bg-gray-900 dark:ring-white/20 ${
-                                isMissed ? "text-[#FF3B30] dark:text-[#FF453A]" : "text-gray-500 dark:text-gray-300"
+                        <div className="relative flex w-10 shrink-0 flex-col items-center">
+                          <div className="relative">
+                            <PeerAvatar
+                              avatarUrl={rec.peerInfo?.avatarUrl}
+                              alt={rec.peerInfo?.name || rec.peerNumber}
+                              sizeClass="h-9 w-9"
+                              fallbackClassName={`bg-gray-100 dark:bg-white/10 ${
+                                isMissed ? "text-[#FF3B30] dark:text-[#FF453A]" : "text-gray-500 dark:text-gray-400"
                               }`}
+                              fallback={
+                                isOutbound ? (
+                                  <ArrowUpRightRegular className="text-base" />
+                                ) : (
+                                  <ArrowDownLeftRegular className="text-base" />
+                                )
+                              }
+                            />
+                            {rec.peerInfo?.avatarUrl ? (
+                              <span
+                                className={`absolute -top-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-white ring-1 ring-black/10 dark:bg-gray-900 dark:ring-white/20 ${
+                                  isMissed ? "text-[#FF3B30] dark:text-[#FF453A]" : "text-gray-500 dark:text-gray-300"
+                                }`}
+                              >
+                                {isOutbound ? (
+                                  <ArrowUpRightRegular className="text-[10px]" />
+                                ) : (
+                                  <ArrowDownLeftRegular className="text-[10px]" />
+                                )}
+                              </span>
+                            ) : null}
+                          </div>
+                          {deviceLabel ? (
+                            <span
+                              title={lineHint}
+                              className="relative z-10 -mt-2 max-w-[44px] truncate rounded-full bg-gray-200 px-1.5 py-[1px] text-[9px] leading-[13px] font-medium text-gray-700 ring-2 ring-white dark:bg-[#2a2d35] dark:text-gray-200 dark:ring-[#18191d]"
                             >
-                              {isOutbound ? (
-                                <ArrowUpRightRegular className="text-[10px]" />
-                              ) : (
-                                <ArrowDownLeftRegular className="text-[10px]" />
-                              )}
+                              {deviceLabel}
                             </span>
                           ) : null}
                         </div>
@@ -1246,12 +1253,12 @@ export default function PhonePage() {
                             ) : null}
                           </div>
 
-                          {subItems.length > 0 ? (
+                          {geoText ? (
                             <div
                               className="mt-0.5 truncate text-[11px] text-gray-500 tabular-nums dark:text-gray-400"
                               title={lineHint}
                             >
-                              {subItems.join(" · ")}
+                              {geoText}
                             </div>
                           ) : null}
                         </div>
@@ -1320,7 +1327,7 @@ export default function PhonePage() {
                     </div>
 
                     {sum ? (
-                      <div className="mt-2 ml-12">
+                      <div className="mt-2 ml-[52px]">
                         <div className="flex items-center gap-2 rounded-lg bg-gray-100/80 px-2.5 py-1.5 text-[11px] text-gray-600 dark:bg-white/[0.04] dark:text-gray-300">
                           <BotRegular className="shrink-0 text-xs text-indigo-400" />
                           {sum.category && sum.category !== "其他" ? (
@@ -1344,7 +1351,7 @@ export default function PhonePage() {
                     ) : null}
 
                     {isAudioOpen ? (
-                      <div className="mt-2 ml-12">
+                      <div className="mt-2 ml-[52px]">
                         <CompactAudioPlayer
                           src={`/api/call-records/${rec.id}/recording`}
                           downloadUrl={`/api/call-records/${rec.id}/recording?download=1`}
