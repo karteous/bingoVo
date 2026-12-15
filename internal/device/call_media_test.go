@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"math"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -60,7 +62,7 @@ func TestConfigureCellularUSBAudio(t *testing.T) {
 		`AT+QGPSCFG="outport","none"`,
 		"AT+QSIDET=0",
 		"AT+QMIC=0,0",
-		"AT+QRXGAIN=8192",
+		`AT+QAUDCFG="decgain",8192`,
 	}
 	if !reflect.DeepEqual(sent, want) {
 		t.Fatalf("commands = %v, want %v", sent, want)
@@ -129,6 +131,71 @@ func TestCellularCallMediaRecoversFromReadStall(t *testing.T) {
 		t.Fatal("expected stalled port to be closed on recovery")
 	}
 	if len(samples) != cellularPCMFrameSamples || samples[0] != 0x1234 {
+		t.Fatalf("unexpected recovered samples: len=%d first=0x%x", len(samples), samples[0])
+	}
+}
+
+type blockingSerialPort struct {
+	closeOnce sync.Once
+	closedCh  chan struct{}
+}
+
+func newBlockingSerialPort() *blockingSerialPort {
+	return &blockingSerialPort{closedCh: make(chan struct{})}
+}
+
+func (b *blockingSerialPort) SetMode(*serial.Mode) error { return nil }
+func (b *blockingSerialPort) Read([]byte) (int, error) {
+	<-b.closedCh
+	return 0, io.ErrClosedPipe
+}
+func (b *blockingSerialPort) Write(p []byte) (int, error)  { return len(p), nil }
+func (b *blockingSerialPort) Drain() error                 { return nil }
+func (b *blockingSerialPort) ResetInputBuffer() error      { return nil }
+func (b *blockingSerialPort) ResetOutputBuffer() error     { return nil }
+func (b *blockingSerialPort) SetDTR(bool) error            { return nil }
+func (b *blockingSerialPort) SetRTS(bool) error            { return nil }
+func (b *blockingSerialPort) GetModemStatusBits() (*serial.ModemStatusBits, error) {
+	return &serial.ModemStatusBits{}, nil
+}
+func (b *blockingSerialPort) SetReadTimeout(time.Duration) error { return nil }
+func (b *blockingSerialPort) Close() error {
+	b.closeOnce.Do(func() { close(b.closedCh) })
+	return nil
+}
+func (b *blockingSerialPort) Break(time.Duration) error { return nil }
+
+func TestCellularCallMediaRecoversFromBlockingReadStall(t *testing.T) {
+	stalledPort := newBlockingSerialPort()
+	pcm := bytes.Repeat([]byte{0x56, 0x34}, cellularPCMFrameSamples+1)
+	freshPort := &fakeSerialPort{data: pcm}
+
+	m := &cellularCallMedia{
+		deviceID:     "ec20",
+		port:         stalledPort,
+		closedCh:     make(chan struct{}),
+		stallTimeout: 30 * time.Millisecond,
+	}
+	recovers := 0
+	m.recoverFn = func(context.Context) error {
+		recovers++
+		if old := m.replacePort(nil); old != nil {
+			_ = old.Close()
+		}
+		m.replacePort(freshPort)
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	samples, err := m.ReadPCM(ctx)
+	if err != nil {
+		t.Fatalf("ReadPCM failed on blocking stall recovery: %v", err)
+	}
+	if recovers != 1 {
+		t.Fatalf("expected 1 recovery attempt, got %d", recovers)
+	}
+	if len(samples) != cellularPCMFrameSamples || samples[0] != 0x3456 {
 		t.Fatalf("unexpected recovered samples: len=%d first=0x%x", len(samples), samples[0])
 	}
 }

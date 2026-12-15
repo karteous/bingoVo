@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.bug.st/serial"
@@ -52,6 +53,8 @@ type cellularCallMedia struct {
 	closedCh     chan struct{}
 	onClose      func()
 	pcmEnabled   bool
+	recoverMu    sync.Mutex
+	recovering   atomic.Bool
 	recoveries   int
 	stallTimeout time.Duration
 	recoverFn    func(context.Context) error
@@ -232,14 +235,14 @@ var cellularUSBAudioInitCommands = []string{
 	`AT+QGPSCFG="outport","none"`,
 	"AT+QSIDET=0",
 	"AT+QMIC=0,0",
-	"AT+QRXGAIN=8192",
+	`AT+QAUDCFG="decgain",8192`,
 }
 
 // configureCellularUSBAudio applies best-effort Quectel AT settings before
 // opening the USB NMEA PCM port: silence GPS output on usbnmea, disable
 // sidetone, zero the analog microphone gain to prevent RF/USB hum, and
-// reduce the default downlink digital gain (20577 -> 8192, ~-8 dB) so
-// loud cellular caller speech does not clip inside the modem DSP.
+// normalize the USB PCM decoder gain (25905 -> 8192, 0 dB) so loud cellular
+// caller speech does not clip inside the modem DSP.
 func configureCellularUSBAudio(ctx context.Context, exec func(context.Context, string) error) {
 	if exec == nil {
 		return
@@ -360,13 +363,41 @@ func (m *cellularCallMedia) recoverPCMStream(ctx context.Context) error {
 	return nil
 }
 
+func (m *cellularCallMedia) triggerStallRecovery(ctx context.Context) {
+	select {
+	case <-m.closedCh:
+		return
+	case <-ctx.Done():
+		return
+	default:
+	}
+	m.recoverMu.Lock()
+	if m.recoverFn == nil || m.recoveries >= cellularPCMMaxRecoveries {
+		m.recoverMu.Unlock()
+		return
+	}
+	m.recoveries++
+	m.recovering.Store(true)
+	recErr := m.recoverFn(ctx)
+	m.recovering.Store(false)
+	m.recoverMu.Unlock()
+
+	if errors.Is(recErr, io.EOF) {
+		_ = m.closePortOnly()
+	}
+}
+
 func (m *cellularCallMedia) ReadPCM(ctx context.Context) ([]int16, error) {
 	tmp := make([]byte, 1024)
 	stallTimeout := m.stallTimeout
 	if stallTimeout <= 0 {
 		stallTimeout = cellularPCMStallTimeout
 	}
-	lastDataAt := time.Now()
+	stallTimer := time.AfterFunc(stallTimeout, func() {
+		m.triggerStallRecovery(ctx)
+	})
+	defer stallTimer.Stop()
+
 	for {
 		for len(m.readBuf) < cellularPCMFrameBytes+1 {
 			select {
@@ -390,10 +421,22 @@ func (m *cellularCallMedia) ReadPCM(ctx context.Context) ([]int16, error) {
 			n, err := port.Read(tmp)
 			if n > 0 {
 				m.readBuf = append(m.readBuf, tmp[:n]...)
-				lastDataAt = time.Now()
+				stallTimer.Reset(stallTimeout)
 			}
 			if err != nil {
-				if m.currentPort() != port {
+				if m.recovering.Load() || m.currentPort() != port {
+					m.readBuf = m.readBuf[:0]
+					m.aligner = pcmAligner{}
+					for m.recovering.Load() {
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-m.closedCh:
+							return nil, io.EOF
+						case <-time.After(20 * time.Millisecond):
+						}
+					}
+					stallTimer.Reset(stallTimeout)
 					continue
 				}
 				if errors.Is(err, io.EOF) {
@@ -407,18 +450,6 @@ func (m *cellularCallMedia) ReadPCM(ctx context.Context) ([]int16, error) {
 				default:
 					return nil, err
 				}
-			}
-			if n == 0 && time.Since(lastDataAt) >= stallTimeout {
-				if m.recoverFn != nil && m.recoveries < cellularPCMMaxRecoveries {
-					m.recoveries++
-					recErr := m.recoverFn(ctx)
-					if errors.Is(recErr, io.EOF) || errors.Is(recErr, context.Canceled) {
-						return nil, recErr
-					}
-					m.readBuf = m.readBuf[:0]
-					m.aligner = pcmAligner{}
-				}
-				lastDataAt = time.Now()
 			}
 		}
 		if m.aligner.check(m.readBuf) {
