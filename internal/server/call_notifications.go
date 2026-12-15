@@ -160,6 +160,10 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 		}
 	}
 
+	if notification.Caller != "" && notification.Caller != "未知号码" {
+		phonebook.WarmOnlineAsync(notification.Caller)
+	}
+
 	var insertedRecordID int64
 	if s.store != nil {
 		localNum := notification.Called
