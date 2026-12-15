@@ -18,6 +18,8 @@ import {
 import { api, apiMessage } from "../api";
 import { useI18n } from "../lib/i18n";
 import { PcmCallAudioBridge } from "../lib/pcmAudio";
+import { phoneRiskBadgeClass } from "../lib/phonebook";
+import { PeerAvatar } from "../components/PeerAvatar";
 import { Modal, Select, message } from "../components/ui";
 import type {
   AssistantCallSummary,
@@ -238,6 +240,7 @@ export default function PhonePage() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [listening, setListening] = useState(false);
   const [detailRecord, setDetailRecord] = useState<CallRecordItem | null>(null);
+  const [recheckingPeer, setRecheckingPeer] = useState(false);
 
   const bridgeRef = useRef<PcmCallAudioBridge | null>(null);
   const activeRecordIdRef = useRef<number>(0);
@@ -708,9 +711,26 @@ export default function PhonePage() {
                         : t("AI 正在连接")}
                   </span>
                 </div>
+                {(selectedAssistant.peerInfo || activeCall?.peerInfo)?.avatarUrl ? (
+                  <div className="flex justify-center pt-1">
+                    <PeerAvatar
+                      avatarUrl={(selectedAssistant.peerInfo || activeCall?.peerInfo)?.avatarUrl}
+                      alt={(selectedAssistant.peerInfo || activeCall?.peerInfo)?.name || selectedAssistant.number}
+                      sizeClass="h-14 w-14"
+                      fallback={null}
+                    />
+                  </div>
+                ) : null}
                 <div className="text-2xl font-medium tracking-tight text-gray-900 tabular-nums dark:text-white">
                   {selectedAssistant.number || activeCall?.number || t("未知号码")}
                 </div>
+                {(selectedAssistant.peerInfo || activeCall?.peerInfo)?.tag ? (
+                  <div>
+                    <span className="inline-flex items-center rounded-full bg-sky-500/12 px-2.5 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-300">
+                      {(selectedAssistant.peerInfo || activeCall?.peerInfo)?.tag}
+                    </span>
+                  </div>
+                ) : null}
                 {selectedAssistant.error ? (
                   <div className="rounded-lg bg-amber-500/10 px-3 py-1.5 text-xs text-amber-600 dark:text-amber-300">
                     {selectedAssistant.error}
@@ -841,19 +861,23 @@ export default function PhonePage() {
                       </span>
                     </div>
                   ) : null}
+                  {activeCall.peerInfo?.avatarUrl ? (
+                    <div className="flex justify-center pt-1">
+                      <PeerAvatar
+                        avatarUrl={activeCall.peerInfo.avatarUrl}
+                        alt={activeCall.peerInfo.name || activeCall.number}
+                        sizeClass="h-16 w-16"
+                        fallback={null}
+                      />
+                    </div>
+                  ) : null}
                   <div className="text-4xl font-medium tracking-tight text-gray-900 tabular-nums dark:text-white">
                     {activeCall.number}
                   </div>
                   {activeCall.peerInfo?.tag ? (
                     <div>
                       <span
-                        className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                          activeCall.peerInfo.risk === "telemarketing" ||
-                          activeCall.peerInfo.risk === "virtual" ||
-                          activeCall.peerInfo.risk === "international"
-                            ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                            : "bg-sky-500/12 text-sky-700 dark:text-sky-300"
-                        }`}
+                        className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${phoneRiskBadgeClass(activeCall.peerInfo.risk)}`}
                       >
                         {activeCall.peerInfo.tag}
                       </span>
@@ -1137,13 +1161,26 @@ export default function PhonePage() {
                   <div key={rec.id} className="py-3 first:pt-1 last:pb-1">
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex min-w-0 items-center gap-3">
-                        <span
-                          className={`flex h-7 w-7 flex-shrink-0 items-center justify-center ${
-                            isMissed ? "text-[#FF3B30] dark:text-[#FF453A]" : "text-gray-400 dark:text-gray-500"
-                          }`}
-                        >
-                          {isOutbound ? <ArrowUpRightRegular className="text-lg" /> : <ArrowDownLeftRegular className="text-lg" />}
-                        </span>
+                        <div className="relative shrink-0">
+                          <PeerAvatar
+                            avatarUrl={rec.peerInfo?.avatarUrl}
+                            alt={rec.peerInfo?.name || rec.peerNumber}
+                            sizeClass="h-9 w-9"
+                            fallbackClassName={`bg-gray-100 dark:bg-white/10 ${
+                              isMissed ? "text-[#FF3B30] dark:text-[#FF453A]" : "text-gray-500 dark:text-gray-400"
+                            }`}
+                            fallback={isOutbound ? <ArrowUpRightRegular className="text-base" /> : <ArrowDownLeftRegular className="text-base" />}
+                          />
+                          {rec.peerInfo?.avatarUrl ? (
+                            <span
+                              className={`absolute -right-0.5 -bottom-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-white ring-1 ring-black/10 dark:bg-gray-900 dark:ring-white/20 ${
+                                isMissed ? "text-[#FF3B30] dark:text-[#FF453A]" : "text-gray-500 dark:text-gray-300"
+                              }`}
+                            >
+                              {isOutbound ? <ArrowUpRightRegular className="text-[10px]" /> : <ArrowDownLeftRegular className="text-[10px]" />}
+                            </span>
+                          ) : null}
+                        </div>
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
                             <span
@@ -1157,14 +1194,8 @@ export default function PhonePage() {
                             </span>
                             {rec.peerInfo?.tag ? (
                               <span
-                                className={`inline-flex max-w-[180px] shrink-0 truncate rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                                  rec.peerInfo.risk === "telemarketing" ||
-                                  rec.peerInfo.risk === "virtual" ||
-                                  rec.peerInfo.risk === "international"
-                                    ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
-                                    : "bg-sky-500/12 text-sky-700 dark:text-sky-300"
-                                }`}
-                                title={rec.peerInfo.tag}
+                                className={`inline-flex max-w-[180px] shrink-0 truncate rounded-full px-2 py-0.5 text-[10px] font-medium ${phoneRiskBadgeClass(rec.peerInfo.risk)}`}
+                                title={rec.peerInfo.verdict || rec.peerInfo.tag}
                               >
                                 {rec.peerInfo.tag}
                               </span>
@@ -1279,6 +1310,78 @@ export default function PhonePage() {
             const lines = parseTranscriptJson(detailRecord.transcriptJson);
             return (
               <div className="space-y-4 text-xs">
+                {(detailRecord.peerInfo?.tag || detailRecord.peerNumber) ? (
+                  <div className="flex items-start justify-between gap-3 rounded-xl bg-gray-50/80 p-3 dark:bg-white/[0.04]">
+                    <div className="flex min-w-0 items-center gap-3">
+                      {detailRecord.peerInfo?.avatarUrl ? (
+                        <PeerAvatar
+                          avatarUrl={detailRecord.peerInfo.avatarUrl}
+                          alt={detailRecord.peerInfo.name || detailRecord.peerNumber}
+                          sizeClass="h-10 w-10"
+                          fallback={null}
+                        />
+                      ) : null}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-gray-900 dark:text-white">
+                            {detailRecord.peerInfo?.name || detailRecord.peerNumber}
+                          </span>
+                          {detailRecord.peerInfo?.verdict ? (
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${phoneRiskBadgeClass(detailRecord.peerInfo.risk)}`}
+                            >
+                              {detailRecord.peerInfo.verdict}
+                            </span>
+                          ) : null}
+                        </div>
+                        {detailRecord.peerInfo?.tag ? (
+                          <div className="mt-0.5 text-gray-500 dark:text-gray-400">{detailRecord.peerInfo.tag}</div>
+                        ) : null}
+                        {detailRecord.peerInfo?.reasons?.length ? (
+                          <div className="mt-0.5 text-[11px] text-gray-400">
+                            {detailRecord.peerInfo.reasons.join("；")}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                    {detailRecord.peerNumber ? (
+                      <button
+                        type="button"
+                        disabled={recheckingPeer}
+                        onClick={async () => {
+                          setRecheckingPeer(true);
+                          try {
+                            const params = new URLSearchParams({
+                              number: detailRecord.peerNumber,
+                              online: "1",
+                              refresh: "1",
+                            });
+                            const res = await api<{ info: PhoneLookupInfo | null }>(
+                              `/phonebook/lookup?${params.toString()}`,
+                            );
+                            if (res.info) {
+                              setDetailRecord((prev) => (prev ? { ...prev, peerInfo: res.info ?? undefined } : prev));
+                              setRecords((prev) =>
+                                prev.map((r) =>
+                                  r.peerNumber === detailRecord.peerNumber
+                                    ? { ...r, peerInfo: res.info ?? undefined }
+                                    : r,
+                                ),
+                              );
+                            }
+                          } catch (e) {
+                            message.error(apiMessage(e));
+                          } finally {
+                            setRecheckingPeer(false);
+                          }
+                        }}
+                        className="shrink-0 rounded-lg border border-gray-200 px-2.5 py-1 text-[11px] font-medium text-gray-600 transition hover:bg-gray-100 disabled:opacity-50 dark:border-white/15 dark:text-gray-300 dark:hover:bg-white/10"
+                      >
+                        {recheckingPeer ? t("查询中…") : t("在线复查")}
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
                 {sum ? (
                   <div className="space-y-1.5 rounded-xl bg-indigo-50/70 p-3 dark:bg-indigo-500/10">
                     <div><span className="font-semibold">来电身份：</span>{sum.caller}</div>

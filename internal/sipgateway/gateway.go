@@ -751,6 +751,30 @@ func (g *Gateway) HandleIncomingCall(call IncomingCall) {
 	go bc.runIncomingBridge()
 }
 
+// PreemptRingingCall allows an automated handler (e.g. AI call assistant) or web answer action
+// to take over an inbound call that is still ringing on the SIP side without hanging up the underlying call.
+func (g *Gateway) PreemptRingingCall(deviceID string) (preempted bool, alreadyActive bool) {
+	if g == nil || strings.TrimSpace(deviceID) == "" {
+		return false, false
+	}
+	g.callMu.Lock()
+	bc := g.activeCall
+	if bc == nil || bc.info.DeviceID != deviceID {
+		g.callMu.Unlock()
+		return false, false
+	}
+	if bc.info.Direction != "inbound" || bc.info.State != "ringing" {
+		g.callMu.Unlock()
+		return false, true
+	}
+	bc.handedOff.Store(true)
+	bc.info.State = "handed_off"
+	g.callMu.Unlock()
+
+	bc.stop()
+	return true, false
+}
+
 // MaybeBridgeOutboundCall bridges a web-initiated outbound call when AutoBridgeOutbound is enabled.
 func (g *Gateway) MaybeBridgeOutboundCall(deviceID, deviceLabel, transport, callID, number string) {
 	cfg := g.currentConfig()
@@ -1947,6 +1971,7 @@ type bridgeCall struct {
 	dtmfBufCh  chan byte
 	media      CallMedia
 	gotAnyResp atomic.Bool
+	handedOff  atomic.Bool
 
 	stopOnce sync.Once
 	doneCh   chan struct{}
@@ -2270,6 +2295,10 @@ func (bc *bridgeCall) runIncomingBridge() {
 	<-ringWatchDone
 
 	if err != nil || !answered {
+		if bc.handedOff.Load() {
+			bc.gateway.logger.Info("SIP incoming call invite handed off to local handler", "device_id", bc.incoming.DeviceID)
+			return
+		}
 		if err != nil {
 			bc.gateway.logger.Info("SIP incoming call invite ended without answer", "device_id", bc.incoming.DeviceID, "error", err)
 		}
@@ -2278,6 +2307,15 @@ func (bc *bridgeCall) runIncomingBridge() {
 		hangupCancel()
 		return
 	}
+
+	bc.gateway.callMu.Lock()
+	if bc.handedOff.Load() {
+		bc.gateway.callMu.Unlock()
+		bc.sendDialogBYE()
+		return
+	}
+	bc.info.State = "answering"
+	bc.gateway.callMu.Unlock()
 
 	ansCtx, ansCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	resolvedID, media, err := bc.gateway.backend.AnswerIncoming(ansCtx, bc.incoming)
@@ -2291,7 +2329,9 @@ func (bc *bridgeCall) runIncomingBridge() {
 		bc.callID = resolvedID
 	}
 	bc.media = media
+	bc.gateway.callMu.Lock()
 	bc.info.State = "active"
+	bc.gateway.callMu.Unlock()
 	bc.bridgeMediaLoop("inbound")
 }
 

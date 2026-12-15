@@ -101,6 +101,9 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
 			return true
 		}
 		s.callAssistant.CancelPending(config.ID)
+		if s.sipGateway != nil {
+			s.sipGateway.PreemptRingingCall(config.ID)
+		}
 		callID = strings.TrimSpace(request.CallID)
 		number = strings.TrimSpace(request.Number)
 		command = "ATA"
@@ -433,6 +436,7 @@ func enrichCallsWithPhonebook(calls []vowifi.Call) []map[string]any {
 		if info, ok := phonebook.Lookup(num); ok {
 			item["peer_info"] = info
 		}
+		phonebook.WarmOnlineAsync(num)
 	}
 	return items
 }
@@ -462,6 +466,7 @@ func parseCLCC(response modem.Response) []map[string]any {
 			if info, ok := phonebook.Lookup(num); ok {
 				call["peer_info"] = info
 			}
+			phonebook.WarmOnlineAsync(num)
 		}
 		result = append(result, call)
 	}

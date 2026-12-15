@@ -335,16 +335,72 @@ export interface CardPolicy {
   updatedAt?: string;
 }
 
+export interface PhoneOnlineInfo {
+  tencentCode?: number;
+  tencentNote?: string;
+  tencentText?: string;
+  area360?: {
+    province?: string;
+    city?: string;
+    sp?: string;
+  };
+  tmini?: {
+    text?: string;
+    province?: string;
+    city?: string;
+    cardType?: string;
+  };
+  checkedAt?: number;
+}
+
 export interface PhoneLookupInfo {
   number?: string;
   name?: string;
   label?: string;
   category?: string;
   region?: string;
+  province?: string;
+  city?: string;
+  zip?: string;
+  areaCode?: string;
   carrier?: string;
-  risk?: "virtual" | "telemarketing" | "international" | "service" | "";
-  source?: "yellowpages" | "sms_signature" | "rule" | "";
+  shape?: string;
+  isVirtual?: boolean;
+  risk?: "virtual" | "telemarketing" | "international" | "service" | "courier" | "harass" | "";
+  source?: "yellowpages" | "sms_signature" | "rule" | "crowd" | "phonedat" | "";
+  logo?: string;
+  avatarUrl?: string;
   tag?: string;
+  verdict?: string;
+  reasons?: string[];
+  crowdTags?: string[];
+  online?: PhoneOnlineInfo;
+}
+
+export interface PhonebookSettingsStatus {
+  autoUpdate: boolean;
+  intervalHours: number;
+  repo: string;
+  mirrorUrl: string;
+  datUrl: string;
+  onlineEnabled: boolean;
+  onlineTimeoutMs: number;
+  source: string;
+  revision: string;
+  orgCount: number;
+  numberCount: number;
+  logoCount: number;
+  usingLocal: boolean;
+  datVersion: string;
+  datPrefixCount: number;
+  datLoaded: boolean;
+  onlineCacheCount: number;
+  lastCheckedAt: number;
+  lastUpdatedAt: number;
+  lastError?: string;
+  updated?: boolean;
+  upToDate?: boolean;
+  datUpdated?: boolean;
 }
 
 export interface SMSContact {
@@ -482,6 +538,7 @@ export interface AssistantDeviceStatusItem {
   deviceId: string;
   recordId: number;
   number: string;
+  peerInfo?: PhoneLookupInfo;
   answerAt?: string;
   active: boolean;
   phase: string;

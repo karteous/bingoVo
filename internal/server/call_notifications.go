@@ -55,8 +55,16 @@ func (value IncomingCallNotification) Text() string {
 		"设备  " + value.DeviceLabel,
 		"来电号码  " + value.Caller,
 	}
-	if info, ok := phonebook.Lookup(value.Caller); ok && info.Tag != "" {
-		lines = append(lines, "号码识别  "+info.Tag)
+	if info, ok := lookupCallPeerForNotify(value.Caller); ok && (info.Tag != "" || info.Verdict != "") {
+		label := info.Tag
+		if (info.Risk == "harass" || info.Risk == "courier") && info.Verdict != "" {
+			if label != "" && label != info.Verdict {
+				label = info.Verdict + "（" + label + "）"
+			} else {
+				label = info.Verdict
+			}
+		}
+		lines = append(lines, "号码识别  "+label)
 	}
 	lines = append(lines,
 		"被呼号码  "+value.Called,
@@ -69,6 +77,18 @@ func (value IncomingCallNotification) Text() string {
 func (value IncomingCallNotification) DetailText() string {
 	lines := strings.Split(value.Text(), "\n")
 	return strings.Join(lines[1:], "\n")
+}
+
+func lookupCallPeerForNotify(number string) (phonebook.Info, bool) {
+	if strings.TrimSpace(number) == "" {
+		return phonebook.Info{}, false
+	}
+	if phonebook.OnlineEnabled() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return phonebook.LookupOnline(ctx, number, false)
+	}
+	return phonebook.Lookup(number)
 }
 
 func shouldSuppressDuplicateCall(key string, now time.Time, window time.Duration) bool {

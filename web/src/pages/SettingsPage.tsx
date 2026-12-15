@@ -42,6 +42,7 @@ import { VoWiFiMTUCard } from "../components/settings/VoWiFiMTUCard";
 import { SIPGatewayCard } from "../components/settings/SIPGatewayCard";
 import { SMSClassifierCard } from "../components/settings/SMSClassifierCard";
 import { CallAssistantCard } from "../components/settings/CallAssistantCard";
+import { PhonebookCard } from "../components/settings/PhonebookCard";
 
 const EMPTY_PASSWORD: PasswordForm = { oldPassword: "", newPassword: "", confirmPassword: "" };
 
@@ -883,6 +884,7 @@ export default function SettingsPage() {
         <SIPGatewayCard devices={devices} devicesFailed={devicesFailed} />
         <SMSClassifierCard />
         <CallAssistantCard devices={devices} devicesFailed={devicesFailed} />
+        <PhonebookCard />
 
         <div className="notify-card ui-card group relative overflow-hidden p-8 lg:col-span-2">
           <CardDecor />

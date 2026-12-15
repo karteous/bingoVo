@@ -2,6 +2,8 @@ import type { PointerEvent } from "react";
 import { ChatMultipleRegular, ChevronRightRegular, DeleteRegular, PersonRegular, SearchRegular } from "@fluentui/react-icons";
 import { Button, EmptyState, ListSkeleton, type SelectOption } from "../ui";
 import { cx } from "../../lib/utils";
+import { PeerAvatar } from "../PeerAvatar";
+import { phoneRiskBadgeClass } from "../../lib/phonebook";
 import {
   SUBSCRIPTION_ACCENTS,
   resolveThreadSubscription,
@@ -239,9 +241,13 @@ export function ContactList(props: ContactListProps) {
                     />
 
                     {/* iOS Contact Avatar */}
-                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-b from-gray-300 to-gray-400 text-sm font-semibold text-white shadow-inner dark:from-white/20 dark:to-white/10">
-                      {avatarLabel || <PersonRegular className="text-lg" />}
-                    </div>
+                    <PeerAvatar
+                      avatarUrl={thread.peerInfo?.avatarUrl}
+                      alt={thread.peerInfo?.name || thread.peer}
+                      sizeClass="h-11 w-11"
+                      fallbackClassName="bg-gradient-to-b from-gray-300 to-gray-400 text-sm font-semibold text-white shadow-inner dark:from-white/20 dark:to-white/10"
+                      fallback={avatarLabel || <PersonRegular className="text-lg" />}
+                    />
 
                     {/* Content */}
                     <div className="min-w-0 flex-1 border-b border-gray-100 pb-2.5 pt-0.5 dark:border-white/[0.07]">
@@ -254,13 +260,9 @@ export function ContactList(props: ContactListProps) {
                             <span
                               className={cx(
                                 "max-w-[110px] shrink-0 truncate rounded-full px-1.5 py-0.2 text-[10px] font-medium",
-                                thread.peerInfo.risk === "telemarketing" ||
-                                  thread.peerInfo.risk === "virtual" ||
-                                  thread.peerInfo.risk === "international"
-                                  ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
-                                  : "bg-sky-500/12 text-sky-700 dark:text-sky-300",
+                                phoneRiskBadgeClass(thread.peerInfo.risk),
                               )}
-                              title={thread.peerInfo.tag}
+                              title={thread.peerInfo.verdict || thread.peerInfo.tag}
                             >
                               {thread.peerInfo.name || thread.peerInfo.tag}
                             </span>

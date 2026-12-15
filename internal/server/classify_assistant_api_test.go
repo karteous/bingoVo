@@ -210,6 +210,35 @@ func TestClassifierAndAssistantAPI(t *testing.T) {
 	if pbData["matched"] != true {
 		t.Fatalf("expected matched=true for 95588, got %#v", pbData)
 	}
+	infoMap := pbData["info"].(map[string]any)
+	avatarURL, _ := infoMap["avatar_url"].(string)
+	if !strings.HasPrefix(avatarURL, "/api/phonebook/logos/") {
+		t.Fatalf("expected avatar_url for 95588, got %#v", infoMap)
+	}
+
+	reqLogo, _ := http.NewRequest(http.MethodGet, app.server.URL+avatarURL, nil)
+	reqLogo.Header.Set("Authorization", "Bearer "+secret)
+	respLogo, err := app.client.Do(reqLogo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respLogo.Body.Close()
+	if respLogo.StatusCode != http.StatusOK || respLogo.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("GET %s = %d content-type=%q", avatarURL, respLogo.StatusCode, respLogo.Header.Get("Content-Type"))
+	}
+
+	code, parsed, raw = do(http.MethodPut, "/api/settings/phonebook", map[string]any{
+		"auto_update":    true,
+		"interval_hours": 72,
+		"mirror_url":     "https://ghfast.top",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT /api/settings/phonebook = %d (%s)", code, raw)
+	}
+	pbs := parsed["data"].(map[string]any)
+	if pbs["interval_hours"] != float64(72) || pbs["mirror_url"] != "https://ghfast.top" {
+		t.Fatalf("unexpected phonebook settings: %#v", pbs)
+	}
 }
 
 type fakeCellularMedia struct {

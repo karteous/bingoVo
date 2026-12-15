@@ -151,8 +151,18 @@ func (s *Server) routeSettingsAPI(
 	case "phonebook/lookup":
 		s.handlePhonebookLookup(w, r)
 		return true
+	case "settings/phonebook":
+		s.handlePhonebookSettings(w, r)
+		return true
+	case "settings/phonebook/update":
+		s.handlePhonebookUpdate(w, r)
+		return true
 	}
 	segments := splitAPIPath(cleanPath)
+	if len(segments) == 3 && segments[0] == "phonebook" && segments[1] == "logos" {
+		s.handlePhonebookLogo(w, r, segments[2])
+		return true
+	}
 	if len(segments) == 4 && segments[0] == "settings" && segments[1] == "notifications" &&
 		segments[2] == "qqbot" && segments[3] == "bind" {
 		s.handleQQBotBind(w, r)
@@ -2276,11 +2286,33 @@ func (s *Server) handlePhonebookLookup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "number or text query parameter is required")
 		return
 	}
+	useOnline := phonebook.OnlineEnabled()
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("online"))) {
+	case "1", "true", "yes":
+		useOnline = true
+	case "0", "false", "no":
+		useOnline = false
+	}
+	refresh := false
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh"))) {
+	case "1", "true", "yes":
+		refresh = true
+	}
+
 	var (
 		info phonebook.Info
 		ok   bool
 	)
-	if text != "" {
+	if useOnline && number != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), phonebook.OnlineTimeout())
+		info, ok = phonebook.LookupOnline(ctx, number, refresh)
+		cancel()
+		if text != "" {
+			if smsInfo, smsOK := phonebook.LookupSMS(number, text); smsOK {
+				info, ok = smsInfo, true
+			}
+		}
+	} else if text != "" {
 		info, ok = phonebook.LookupSMS(number, text)
 	} else {
 		info, ok = phonebook.Lookup(number)

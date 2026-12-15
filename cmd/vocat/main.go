@@ -680,6 +680,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	handler.StartAutomaticTasks(pollContext)
 	handler.StartSMSClassifier(pollContext)
 	handler.StartCallAssistantMaintenance(pollContext)
+	handler.StartPhonebookUpdater(pollContext)
 
 	serverConfig := func(handler http.Handler) *http.Server {
 		return &http.Server{

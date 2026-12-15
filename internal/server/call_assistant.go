@@ -433,6 +433,7 @@ type AssistantDeviceStatus struct {
 	DeviceID string                     `json:"device_id"`
 	RecordID int64                      `json:"record_id"`
 	Number   string                     `json:"number"`
+	PeerInfo *phonebook.Info            `json:"peer_info,omitempty"`
 	AnswerAt *time.Time                 `json:"answer_at,omitempty"`
 	Active   bool                       `json:"active"`
 	Phase    string                     `json:"phase"`
@@ -507,10 +508,15 @@ func (m *callAssistantManager) StatusList() []AssistantDeviceStatus {
 	out := make([]AssistantDeviceStatus, 0, len(m.pending)+len(m.active))
 	for _, p := range m.pending {
 		at := p.answerAt
+		var peerInfo *phonebook.Info
+		if info, ok := phonebook.Lookup(p.number); ok {
+			peerInfo = &info
+		}
 		out = append(out, AssistantDeviceStatus{
 			DeviceID: p.deviceID,
 			RecordID: p.recordID,
 			Number:   p.number,
+			PeerInfo: peerInfo,
 			AnswerAt: &at,
 			Lines:    []assistant.TranscriptLine{},
 		})
@@ -786,8 +792,12 @@ func (m *callAssistantManager) HandleListenWS(w http.ResponseWriter, r *http.Req
 
 func (m *callAssistantManager) pickup(ctx context.Context, p *pendingAssistantCall) error {
 	if m.s.sipGateway != nil {
-		if st := m.s.sipGateway.Status(); st.ActiveCall != nil && st.ActiveCall.DeviceID == p.deviceID {
+		preempted, alreadyActive := m.s.sipGateway.PreemptRingingCall(p.deviceID)
+		if alreadyActive {
 			return errors.New("SIP 网关正在处理该通话")
+		}
+		if preempted && m.s.logger != nil {
+			m.s.logger.Info("AI 助手接管正在响铃的 SIP 来电", "device_id", p.deviceID)
 		}
 	}
 	cfg, err := m.s.store.Device(ctx, p.deviceID)
@@ -1107,10 +1117,15 @@ func (c *assistantCallSession) status() AssistantDeviceStatus {
 	defer c.mu.Unlock()
 	lines := make([]assistant.TranscriptLine, len(c.lines))
 	copy(lines, c.lines)
+	var peerInfo *phonebook.Info
+	if info, ok := phonebook.Lookup(c.number); ok {
+		peerInfo = &info
+	}
 	return AssistantDeviceStatus{
 		DeviceID: c.deviceID,
 		RecordID: c.recordID,
 		Number:   c.number,
+		PeerInfo: peerInfo,
 		Active:   true,
 		Phase:    c.phase,
 		Error:    c.errText,
@@ -1561,8 +1576,16 @@ func (s *Server) notifyAssistantSummary(ctx context.Context, deviceID, deviceLab
 		"设备：" + firstNonEmpty(deviceLabel, deviceID),
 		"来电：" + caller,
 	}
-	if info, ok := phonebook.Lookup(caller); ok && info.Tag != "" {
-		lines = append(lines, "号码识别："+info.Tag)
+	if info, ok := lookupCallPeerForNotify(caller); ok && (info.Tag != "" || info.Verdict != "") {
+		label := info.Tag
+		if (info.Risk == "harass" || info.Risk == "courier") && info.Verdict != "" {
+			if label != "" && label != info.Verdict {
+				label = info.Verdict + "（" + label + "）"
+			} else {
+				label = info.Verdict
+			}
+		}
+		lines = append(lines, "号码识别："+label)
 	}
 	if sum.Category != "" {
 		lines = append(lines, "分类："+sum.Category+"（紧急度："+firstNonEmpty(sum.Urgency, "中")+"）")

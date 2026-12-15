@@ -2,6 +2,8 @@ import type { KeyboardEvent, PointerEvent, RefObject, UIEvent } from "react";
 import { ArrowUpRegular, ChevronLeftRegular, CopyRegular, DeleteRegular, DismissRegular, InfoRegular, PersonRegular } from "@fluentui/react-icons";
 import { Button, EmptyState, Select, Spinner, type SelectOption } from "../ui";
 import { cx } from "../../lib/utils";
+import { PeerAvatar } from "../PeerAvatar";
+import { phoneRiskBadgeClass } from "../../lib/phonebook";
 import { categoryStyle } from "../../lib/smsCategories";
 import type { SMSMessage } from "../../types";
 import {
@@ -191,15 +193,25 @@ export function ThreadPanel(props: ThreadPanelProps) {
               <span>{t("返回")}</span>
             </button>
             <div className="flex min-w-0 flex-1 flex-col items-center text-center">
-              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-b from-gray-300 to-gray-400 text-xs font-semibold text-white dark:from-white/20 dark:to-white/10">
-                {avatarText || <PersonRegular className="text-sm" />}
-              </div>
+              <PeerAvatar
+                avatarUrl={activeThread.peerInfo?.avatarUrl}
+                alt={activeThread.peerInfo?.name || activeThread.peer}
+                sizeClass="h-8 w-8"
+                fallbackClassName="bg-gradient-to-b from-gray-300 to-gray-400 text-xs font-semibold text-white dark:from-white/20 dark:to-white/10"
+                fallback={avatarText || <PersonRegular className="text-sm" />}
+              />
               <div className="mt-1 flex max-w-full items-center justify-center gap-1.5">
                 <span className="truncate text-[13px] font-semibold text-gray-900 dark:text-white">
                   {activeThread.peer}
                 </span>
                 {activeThread.peerInfo?.tag ? (
-                  <span className="max-w-[140px] shrink-0 truncate rounded-full bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                  <span
+                    className={cx(
+                      "max-w-[140px] shrink-0 truncate rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                      phoneRiskBadgeClass(activeThread.peerInfo.risk),
+                    )}
+                    title={activeThread.peerInfo.verdict || activeThread.peerInfo.tag}
+                  >
                     {activeThread.peerInfo.tag}
                   </span>
                 ) : null}
@@ -220,9 +232,13 @@ export function ThreadPanel(props: ThreadPanelProps) {
           <>
             <div className="flex min-w-0 items-center gap-3">
               {activeThread ? (
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-b from-gray-300 to-gray-400 text-xs font-semibold text-white dark:from-white/20 dark:to-white/10">
-                  {avatarText || <PersonRegular className="text-base" />}
-                </div>
+                <PeerAvatar
+                  avatarUrl={activeThread.peerInfo?.avatarUrl}
+                  alt={activeThread.peerInfo?.name || activeThread.peer}
+                  sizeClass="h-9 w-9"
+                  fallbackClassName="bg-gradient-to-b from-gray-300 to-gray-400 text-xs font-semibold text-white dark:from-white/20 dark:to-white/10"
+                  fallback={avatarText || <PersonRegular className="text-base" />}
+                />
               ) : null}
               <div className="min-w-0">
                 <div className="flex min-w-0 items-center gap-2">
@@ -233,12 +249,9 @@ export function ThreadPanel(props: ThreadPanelProps) {
                     <span
                       className={cx(
                         "shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium",
-                        activeThread.peerInfo.risk === "telemarketing" ||
-                          activeThread.peerInfo.risk === "virtual" ||
-                          activeThread.peerInfo.risk === "international"
-                          ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
-                          : "bg-sky-500/12 text-sky-700 dark:text-sky-300",
+                        phoneRiskBadgeClass(activeThread.peerInfo.risk),
                       )}
+                      title={activeThread.peerInfo.verdict || activeThread.peerInfo.tag}
                     >
                       {activeThread.peerInfo.tag}
                     </span>

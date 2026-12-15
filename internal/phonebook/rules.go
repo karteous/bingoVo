@@ -27,10 +27,12 @@ func lookupInternational(raw string) (Info, bool) {
 			return Info{
 				Number:   raw,
 				Region:   region,
+				Shape:    "international",
 				Category: "国际/境外来电",
 				Risk:     "international",
 				Source:   "rule",
 				Tag:      region + " · 国际/境外号码",
+				Verdict:  "国际/境外号码",
 			}, true
 		}
 	}
@@ -38,10 +40,12 @@ func lookupInternational(raw string) (Info, bool) {
 	return Info{
 		Number:   raw,
 		Region:   "境外号码",
+		Shape:    "international",
 		Category: "国际/境外来电",
 		Risk:     "international",
 		Source:   "rule",
 		Tag:      "国际/境外号码",
+		Verdict:  "国际/境外号码",
 	}, true
 }
 

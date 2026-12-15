@@ -126,6 +126,14 @@ func (s *Store) RecordingsDir() string {
 	return filepath.Join(os.TempDir(), "vocat-call-recordings")
 }
 
+// PhonebookDir returns the directory where updated yellowpages data and logos are stored.
+func (s *Store) PhonebookDir() string {
+	if s != nil && isFilesystemPath(s.dbPath) {
+		return filepath.Join(filepath.Dir(s.dbPath), "phonebook")
+	}
+	return filepath.Join(os.TempDir(), "vocat_phonebook")
+}
+
 // migrate applies supported schema upgrades transactionally and rejects databases created by newer binaries.
 func migrate(ctx context.Context, db *sql.DB) error {
 	var version int
