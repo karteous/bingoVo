@@ -18,11 +18,13 @@ import {
   type SmsThread,
 } from "../components/sms/smsText";
 import {
+  SUBSCRIPTION_ACCENTS,
   buildIccidPhoneLookup,
   collectSubscriptionOptions,
   filterThreadsBySubscriptionAndQuery,
   resolveThreadHeaderMeta,
   resolveThreadSubscription,
+  shouldShowSubscriptionBar,
 } from "../components/sms/smsSubscription";
 import {
   deleteMessage,
@@ -171,6 +173,10 @@ export default function SmsPage() {
   const subscriptionOptions = useMemo(
     () => collectSubscriptionOptions(contacts, t("未识别号码"), iccidPhoneLookup),
     [contacts, iccidPhoneLookup, t],
+  );
+  const showSubscriptionBar = useMemo(
+    () => shouldShowSubscriptionBar(subscriptionOptions, selectedSubscription),
+    [subscriptionOptions, selectedSubscription],
   );
   const categoryOptions = useMemo<CategoryFilterOption[]>(() => {
     const counts = new Map<string, number>();
@@ -831,32 +837,89 @@ export default function SmsPage() {
         ) : null}
         <div className="sms-main-layout">
           {isDesktop ? (
-            <div className="flex flex-col border-r border-gray-100 dark:border-white/10">
+            <div className="flex min-h-0 flex-col border-r border-gray-100 dark:border-white/10">
               <div className="border-b border-gray-100 p-4 dark:border-white/10">
                 <div className="text-xs font-bold uppercase tracking-wider text-gray-500">{t("设备")}</div>
               </div>
-              <div className="space-y-1 overflow-auto p-3">
-                {deviceFilters.map((d) => (
-                  <button
-                    key={d.id}
-                    type="button"
-                    onClick={() => void selectDevice(d.id)}
-                    className={cx(
-                      "flex w-full items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left transition-all",
-                      selectedDevice === d.id
-                        ? "border-indigo-200 bg-indigo-50/70 dark:border-indigo-500/30 dark:bg-indigo-500/10"
-                        : "border-transparent hover:bg-gray-50/60 dark:hover:bg-white/5",
-                    )}
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-bold text-gray-800 dark:text-gray-100">{d.label}</div>
-                      <div className="truncate text-xs text-gray-400">{d.id === "all" ? t("汇总全部设备检测记录") : d.id}</div>
+              <div className="min-h-0 flex-1 overflow-auto">
+                <div className="space-y-1 p-3">
+                  {deviceFilters.map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => void selectDevice(d.id)}
+                      className={cx(
+                        "flex w-full items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left transition-all",
+                        selectedDevice === d.id
+                          ? "border-indigo-200 bg-indigo-50/70 dark:border-indigo-500/30 dark:bg-indigo-500/10"
+                          : "border-transparent hover:bg-gray-50/60 dark:hover:bg-white/5",
+                      )}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-bold text-gray-800 dark:text-gray-100">{d.label}</div>
+                        <div className="truncate text-xs text-gray-400">{d.id === "all" ? t("汇总全部设备检测记录") : d.id}</div>
+                      </div>
+                      {d.id !== "all" ? (
+                        <span className={cx("h-2 w-2 shrink-0 rounded-full", d.healthy ? "bg-green-500" : "bg-red-500")} />
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+                {showSubscriptionBar ? (
+                  <div className="border-t border-gray-100 dark:border-white/10">
+                    <div className="px-4 pb-2 pt-3 text-xs font-bold uppercase tracking-wider text-gray-500">
+                      {t("本机号码")}
                     </div>
-                    {d.id !== "all" ? (
-                      <span className={cx("h-2 w-2 rounded-full", d.healthy ? "bg-green-500" : "bg-red-500")} />
-                    ) : null}
-                  </button>
-                ))}
+                    <div role="tablist" aria-label={t("按本机号码筛选")} className="space-y-1 px-3 pb-3">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={selectedSubscription === "all"}
+                        onClick={() => selectSubscription("all")}
+                        className={cx(
+                          "flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-all",
+                          selectedSubscription === "all"
+                            ? "border-indigo-200 bg-indigo-50/70 text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200"
+                            : "border-transparent text-gray-700 hover:bg-gray-50/60 dark:text-gray-200 dark:hover:bg-white/5",
+                        )}
+                      >
+                        <span className="truncate text-sm font-semibold">{t("全部号码")}</span>
+                        <span className="shrink-0 font-mono text-xs opacity-70">{contacts.length}</span>
+                      </button>
+                      {subscriptionOptions.map((opt) => {
+                        const active = selectedSubscription === opt.id;
+                        const accent = SUBSCRIPTION_ACCENTS[opt.accentIndex] ?? SUBSCRIPTION_ACCENTS[0];
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={() => selectSubscription(active ? "all" : opt.id)}
+                            title={`${opt.label} (${opt.threadCount})`}
+                            className={cx(
+                              "flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-all",
+                              active
+                                ? accent.pillActive
+                                : "border-transparent text-gray-700 hover:bg-gray-50/60 dark:text-gray-200 dark:hover:bg-white/5",
+                            )}
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span
+                                className={cx("h-2 w-2 shrink-0 rounded-full", opt.known ? accent.dot : "bg-gray-400")}
+                              />
+                              <span className="truncate font-mono text-xs font-medium">{opt.label}</span>
+                              {opt.unreadCount > 0 ? (
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500" />
+                              ) : null}
+                            </div>
+                            <span className="shrink-0 font-mono text-xs opacity-70">{opt.threadCount}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
               </div>
             </div>
           ) : null}

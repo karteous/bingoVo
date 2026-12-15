@@ -6,7 +6,6 @@ import { PeerAvatar } from "../PeerAvatar";
 import { phoneRiskBadgeClass } from "../../lib/phonebook";
 import {
   SUBSCRIPTION_ACCENTS,
-  resolveThreadSubscription,
   shouldShowSubscriptionBar,
   type SubscriptionFilterOption,
 } from "./smsSubscription";
@@ -63,16 +62,12 @@ export function ContactList(props: ContactListProps) {
   const {
     isMobile,
     isDesktop,
-    selectedDevice,
-    deviceOptions,
-    onSelectDevice,
     selectedSubscription,
     subscriptionOptions,
     selectedCategory,
     categoryOptions,
     onSelectCategory,
     totalThreadCount,
-    iccidPhoneLookup,
     onSelectSubscription,
     searchQuery,
     onSearchChange,
@@ -89,7 +84,7 @@ export function ContactList(props: ContactListProps) {
     onRowPointerEnd,
   } = props;
 
-  const showSubscriptionBar = shouldShowSubscriptionBar(subscriptionOptions, selectedSubscription);
+  const showSubscriptionBar = isMobile && shouldShowSubscriptionBar(subscriptionOptions, selectedSubscription);
 
   return (
     <div className={cx("flex min-h-0 min-w-0 flex-col", isDesktop && "border-r border-gray-100 dark:border-white/10")}>
@@ -201,12 +196,6 @@ export function ContactList(props: ContactListProps) {
             const unread = isUnread(thread);
             const active = activeKey === thread.key;
             const avatarLabel = peerAvatarText(thread.peer);
-            const sub = resolveThreadSubscription(thread, iccidPhoneLookup);
-            const accent = SUBSCRIPTION_ACCENTS[sub.accentIndex] ?? SUBSCRIPTION_ACCENTS[0];
-            const badgeTitle =
-              sub.known && thread.lastDeviceName && selectedDevice === "all"
-                ? `${thread.lastDeviceName} · ${sub.label}`
-                : sub.label || thread.lastDeviceName || "";
             return (
               <div
                 key={thread.key}
@@ -283,26 +272,8 @@ export function ContactList(props: ContactListProps) {
                           <ChevronRightRegular className="text-xs opacity-60" />
                         </div>
                       </div>
-                      <div className="mt-0.5 flex items-end justify-between gap-2">
-                        <div className="line-clamp-2 min-h-[2.25em] flex-1 text-[13px] leading-[1.35] text-gray-500 dark:text-gray-400">
-                          {thread.lastMessage}
-                        </div>
-                        {sub.known ? (
-                          <div
-                            title={badgeTitle}
-                            className={cx(
-                              "inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-medium leading-tight",
-                              accent.badge,
-                            )}
-                          >
-                            <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", accent.dot)} />
-                            <span className="truncate">{sub.label}</span>
-                          </div>
-                        ) : thread.lastDeviceName ? (
-                          <span title={badgeTitle} className="shrink-0 rounded-md bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500 dark:bg-white/[0.06] dark:text-gray-400">
-                            {thread.lastDeviceName}
-                          </span>
-                        ) : null}
+                      <div className="mt-0.5 line-clamp-2 min-h-[2.25em] text-[13px] leading-[1.35] text-gray-500 dark:text-gray-400">
+                        {thread.lastMessage}
                       </div>
                     </div>
                   </button>
