@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -50,6 +52,9 @@ const (
 	flightModeTransitionTimeout = 45 * time.Second
 	deviceStartupTimeout        = 4 * time.Minute
 	stableModemWaitTimeout      = 45 * time.Second
+	coldBootUptimeThreshold     = 90 * time.Second
+	coldBootModemStableFor      = 20 * time.Second
+	warmStartModemStableFor     = 2 * time.Second
 	ec20RegistrationGrace       = 2 * time.Minute
 	ec20RegistrationEscalation  = 3 * time.Minute
 )
@@ -326,6 +331,35 @@ func startupFlightModeContext(parent context.Context) (context.Context, context.
 	return context.WithTimeout(parent, flightModeTransitionTimeout)
 }
 
+func readHostUptime() (time.Duration, bool) {
+	raw, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0, false
+	}
+	return parseProcUptime(string(raw))
+}
+
+func parseProcUptime(content string) (time.Duration, bool) {
+	fields := strings.Fields(content)
+	if len(fields) == 0 {
+		return 0, false
+	}
+	seconds, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
+		return 0, false
+	}
+	return time.Duration(seconds * float64(time.Second)), true
+}
+
+// startupModemStabilityWindow keeps the long USB-enumeration guard only during
+// an actual host cold boot; service restarts/updates settle in 2 seconds.
+func startupModemStabilityWindow(uptime time.Duration, hasUptime bool) (time.Duration, time.Duration) {
+	if hasUptime && uptime < coldBootUptimeThreshold {
+		return coldBootModemStableFor, coldBootModemStableFor
+	}
+	return warmStartModemStableFor, warmStartModemStableFor
+}
+
 func main() {
 	logs := loghub.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}), 2000)
 	logger := slog.New(logs)
@@ -518,30 +552,6 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	if err != nil {
 		return fmt.Errorf("create device manager: %w", err)
 	}
-	// Device startup has a separate budget because EC20 CFUN transitions can
-	// temporarily remove the USB serial transport, and OpenStick 410 deliberately
-	// delays its persisted VoWiFi policy after a cold boot. Do not reuse the short
-	// database/configuration deadline for this hardware lifecycle.
-	deviceStartupContext, cancelDeviceStartup := deviceStartupContext(startupContext)
-	defer cancelDeviceStartup()
-	stableModemContext, cancelStableModem := context.WithTimeout(deviceStartupContext, stableModemWaitTimeout)
-	if err := deviceManager.WaitForStableModem(
-		stableModemContext,
-		20*time.Second,
-		time.Second,
-		20*time.Second,
-	); err != nil {
-		logger.Warn("wait for stable modem enumeration", "error", err)
-	}
-	cancelStableModem()
-	if err := deviceManager.Start(deviceStartupContext); err != nil {
-		logger.Warn("device discovery is not available at startup", "error", err)
-	}
-	if err := provisionDiscoveredDevices(deviceStartupContext, database, deviceManager); err != nil {
-		logger.Warn("automatic first-run device provisioning failed", "error", err)
-	}
-	configureDeviceBackends(deviceStartupContext, logger, database, deviceManager)
-	restoreDefaultCellularRadios(deviceStartupContext, logger, database, deviceManager)
 	defer func() {
 		stopContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -554,8 +564,8 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 
 	var onIncomingCall func(context.Context, ims.ReceivedCall) error
 
-	vowifiManager, err := configureVoWiFiRuntime(
-		deviceStartupContext,
+	vowifiManager, err := newVoWiFiRuntimeManager(
+		startupContext,
 		logger,
 		database,
 		deviceManager,
@@ -570,19 +580,6 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	if err != nil {
 		return fmt.Errorf("configure VoWiFi runtime: %w", err)
 	}
-	// Start background consumers only after the synchronous radio/VoWiFi
-	// startup sequence. A snapshot refresh also takes the device operation
-	// mutex; starting it earlier can strand cold boot forever behind a serial
-	// read from an unstable USB enumeration.
-	go pollDeviceSnapshots(pollContext, deviceLogger, database, deviceManager)
-	go collectCellularTraffic(pollContext, logger, database)
-	go persistLogsToStore(pollContext, logger, logs, database)
-	if !developerEnabled {
-		go disableAllDeveloperCellularData(pollContext, logger, database, deviceManager)
-	} else {
-		go watchDeveloperDisable(pollContext, logger, database, deviceManager, exportProxyManager, legacyExportProxyConfig)
-	}
-	go reconcileCardPolicies(pollContext, logger, database, deviceManager, vowifiManager)
 	defer func() {
 		stopContext, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -590,6 +587,12 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 			logger.Warn("stop VoWiFi runtime", "error", err)
 		}
 	}()
+	// Device startup has a separate budget because EC20 CFUN transitions can
+	// temporarily remove the USB serial transport, and OpenStick 410 deliberately
+	// delays its persisted VoWiFi policy after a cold boot. Do not reuse the short
+	// database/configuration deadline for this hardware lifecycle.
+	deviceStartupContext, cancelDeviceStartup := deviceStartupContext(startupContext)
+	defer cancelDeviceStartup()
 
 	// MCP ships enabled; VOCAT_MCP_ENABLED=false (or the config file)
 	// removes the endpoint. Read-only tokens receive a server variant whose
@@ -668,16 +671,14 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 		})
 		return nil
 	}
+	go persistLogsToStore(pollContext, logger, logs, database)
+	go collectCellularTraffic(pollContext, logger, database)
 	go handler.StartLogRetentionLoop(pollContext, time.Minute)
 	go handler.StartSMSOtpRetentionLoop(pollContext, time.Minute)
 	handler.StartSSOCleanup(pollContext)
-	go handler.StartSMSSyncLoop(pollContext, 15*time.Second)
-	handler.StartCellularDataReconciler(pollContext)
 	handler.StartTelegramBot(pollContext)
 	handler.StartSMSNotificationDispatchers(pollContext)
-	go handler.StartCellularCallMonitor(pollContext)
 	handler.StartSIPGateway(pollContext)
-	handler.StartAutomaticTasks(pollContext)
 	handler.StartSMSClassifier(pollContext)
 	handler.StartCallAssistantMaintenance(pollContext)
 	handler.StartPhonebookUpdater(pollContext)
@@ -736,6 +737,71 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 			err = nil
 		}
 		serverError <- err
+	}()
+
+	// Run hardware stabilization, discovery, radio recovery, and VoWiFi
+	// startup asynchronously after HTTP is already listening so the web UI is
+	// reachable immediately, while preserving strict internal ordering.
+	hardwareStartupDone := make(chan struct{})
+	go func() {
+		defer close(hardwareStartupDone)
+		stableFor, initialWait := startupModemStabilityWindow(readHostUptime())
+		stableModemContext, cancelStableModem := context.WithTimeout(deviceStartupContext, stableModemWaitTimeout)
+		if err := deviceManager.WaitForStableModem(
+			stableModemContext,
+			stableFor,
+			time.Second,
+			initialWait,
+		); err != nil && deviceStartupContext.Err() == nil {
+			logger.Warn("wait for stable modem enumeration", "error", err)
+		}
+		cancelStableModem()
+		if deviceStartupContext.Err() != nil {
+			return
+		}
+		if err := deviceManager.Start(deviceStartupContext); err != nil {
+			if deviceStartupContext.Err() != nil {
+				return
+			}
+			logger.Warn("device discovery is not available at startup", "error", err)
+		}
+		if deviceStartupContext.Err() != nil {
+			return
+		}
+		if err := provisionDiscoveredDevices(deviceStartupContext, database, deviceManager); err != nil {
+			if deviceStartupContext.Err() != nil {
+				return
+			}
+			logger.Warn("automatic first-run device provisioning failed", "error", err)
+		}
+		configureDeviceBackends(deviceStartupContext, logger, database, deviceManager)
+		restoreDefaultCellularRadios(deviceStartupContext, logger, database, deviceManager)
+		if err := startVoWiFiStartupPolicies(deviceStartupContext, logger, database, deviceManager, vowifiManager); err != nil {
+			if deviceStartupContext.Err() != nil {
+				return
+			}
+			logger.Warn("start VoWiFi startup policies failed", "error", err)
+		}
+		if pollContext.Err() != nil || deviceStartupContext.Err() != nil {
+			return
+		}
+		// Start hardware-dependent consumers only after the synchronous
+		// radio/VoWiFi startup sequence completes.
+		go pollDeviceSnapshots(pollContext, deviceLogger, database, deviceManager)
+		if !developerEnabled {
+			go disableAllDeveloperCellularData(pollContext, logger, database, deviceManager)
+		} else {
+			go watchDeveloperDisable(pollContext, logger, database, deviceManager, exportProxyManager, legacyExportProxyConfig)
+		}
+		go reconcileCardPolicies(pollContext, logger, database, deviceManager, vowifiManager)
+		go handler.StartSMSSyncLoop(pollContext, 15*time.Second)
+		handler.StartCellularDataReconciler(pollContext)
+		go handler.StartCellularCallMonitor(pollContext)
+		handler.StartAutomaticTasks(pollContext)
+	}()
+	defer func() {
+		cancelDeviceStartup()
+		<-hardwareStartupDone
 	}()
 
 	select {
@@ -962,7 +1028,7 @@ func watchDeveloperDisable(
 	}
 }
 
-func configureVoWiFiRuntime(
+func newVoWiFiRuntimeManager(
 	ctx context.Context,
 	logger *slog.Logger,
 	database *store.Store,
@@ -1058,6 +1124,32 @@ func configureVoWiFiRuntime(
 			_ = manager.Close(context.Background())
 			return nil, fmt.Errorf("register device %q VoWiFi runtime: %w", deviceConfig.ID, err)
 		}
+	}
+	return manager, nil
+}
+
+func startVoWiFiStartupPolicies(
+	ctx context.Context,
+	logger *slog.Logger,
+	database *store.Store,
+	deviceManager *device.Manager,
+	manager *vowifiruntime.Manager,
+) error {
+	mapper := integration.ATMapper{
+		Store:   database,
+		Devices: deviceManager,
+	}
+	configured, err := database.ListDevices(ctx)
+	if err != nil {
+		return err
+	}
+	for _, deviceConfig := range configured {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := manager.Ensure(ctx, deviceConfig.ID); err != nil {
+			return fmt.Errorf("register device %q VoWiFi runtime: %w", deviceConfig.ID, err)
+		}
 		if deviceConfig.VoWiFiEnabled {
 			if entry, mapErr := mapper.Get(deviceConfig.ID); mapErr == nil {
 				flightErr := protectVoWiFiStartupRadio(ctx, deviceManager, entry.ID)
@@ -1086,12 +1178,11 @@ func configureVoWiFiRuntime(
 				wifi410VoWiFiStartupDelay,
 				requestEnable,
 			); err != nil {
-				_ = manager.Close(context.Background())
-				return nil, fmt.Errorf("start device %q VoWiFi policy: %w", deviceConfig.ID, err)
+				return fmt.Errorf("start device %q VoWiFi policy: %w", deviceConfig.ID, err)
 			}
 		}
 	}
-	return manager, nil
+	return nil
 }
 
 const (
