@@ -127,3 +127,90 @@ func TestOnlineCrowdAggregationAndPrecedence(t *testing.T) {
 		t.Fatalf("expected online_cache.json on disk: %v", err)
 	}
 }
+
+func TestLookupOnlineReturnsPartialResultWhenSlowSourceTimesOut(t *testing.T) {
+	prevTx := tencentBaseURL
+	prev360 := area360BaseURL
+	prevTmini := tminiBaseURL
+	prevDir := getDataDir()
+	defer func() {
+		tencentBaseURL = prevTx
+		area360BaseURL = prev360
+		tminiBaseURL = prevTmini
+		clearOnlineCacheMemory()
+		Init(prevDir)
+	}()
+
+	clearOnlineCacheMemory()
+	Init(t.TempDir())
+
+	var areaHits atomic.Int32
+	txDone := make(chan struct{}, 1)
+	releaseTmini := make(chan struct{})
+	tminiDone := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/core/sjg/phone_type_uncode":
+			_, _ = w.Write([]byte(`cb({"data":"高风险电话","reCode":0})`))
+			select {
+			case txDone <- struct{}{}:
+			default:
+			}
+		case "/phonearea.php":
+			areaHits.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"data":{"province":"上海","city":"上海","sp":"固话"}}`))
+		case "/api/PhoneInfo":
+			<-releaseTmini
+			_, _ = w.Write([]byte(`{"code":0,"data":{"Text":"高风险电话","Province":"上海","City":"上海"}}`))
+			select {
+			case tminiDone <- struct{}{}:
+			default:
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tencentBaseURL = srv.URL
+	area360BaseURL = srv.URL
+	tminiBaseURL = srv.URL
+
+	WarmOnlineAsync("02120381436")
+	select {
+	case <-txDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fast tencent response")
+	}
+
+	// 慢源尚未返回时，短超时必须立即拿到腾讯已返回的众包标记，而不是退回只剩归属地。
+	lookupCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	info, ok := LookupOnline(lookupCtx, "02120381436", false)
+	if !ok {
+		t.Fatal("expected partial online lookup to succeed")
+	}
+	if info.Risk != "harass" || info.Name != "高风险电话" {
+		t.Fatalf("partial lookup = %+v, want Risk=harass Name=高风险电话", info)
+	}
+	if areaHits.Load() != 0 {
+		t.Fatalf("area360 hits = %d, want 0 when offline landline region exists", areaHits.Load())
+	}
+
+	close(releaseTmini)
+	select {
+	case <-tminiDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tmini goroutine")
+	}
+
+	// 后台完成后缓存应就绪，离线 Lookup 也能命中。
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cached, ok := Lookup("02120381436"); ok && cached.Source == "crowd" && cached.Name == "高风险电话" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected completed online result to populate cache")
+}

@@ -98,7 +98,11 @@ func formatYakCallerDisplay(caller string) string {
 	}
 	info, ok := phonebook.Lookup(caller)
 	if phonebook.OnlineEnabled() && (!ok || info.Source != "yellowpages") {
-		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		wait := 1500 * time.Millisecond
+		if configured := phonebook.OnlineTimeout(); configured > 0 && configured < wait {
+			wait = configured
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		onlineInfo, onlineOK := phonebook.LookupOnline(ctx, caller, false)
 		cancel()
 		if onlineOK {

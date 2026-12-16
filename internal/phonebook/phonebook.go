@@ -538,7 +538,7 @@ func formatTag(info Info) string {
 
 var (
 	courierTagKeywords = []string{"快递", "外卖", "送餐", "闪送", "跑腿", "骑手", "配送", "速递", "物流"}
-	harassTagKeywords  = []string{"骚扰", "诈骗", "推销", "营销", "广告", "中介", "贷款", "催收", "保险", "理财", "招聘", "猎头", "房产", "培训", "作弊", "违法"}
+	harassTagKeywords  = []string{"骚扰", "诈骗", "高风险", "风险", "推销", "营销", "广告", "中介", "贷款", "催收", "保险", "理财", "招聘", "猎头", "房产", "培训", "作弊", "违法"}
 )
 
 func classifyShape(key string) string {

@@ -472,6 +472,16 @@ func TestFormatYakPeerDisplay(t *testing.T) {
 		t.Fatalf("formatPeerDisplayForYak harass = %q", gotHarass)
 	}
 
+	gotHighRisk := formatPeerDisplayForYak("02120381436", phonebook.Info{
+		Name:   "高风险电话",
+		Risk:   "harass",
+		Region: "上海",
+		Tag:    "上海 · 固话",
+	}, true)
+	if gotHighRisk != "高风险电话 (02120381436)" {
+		t.Fatalf("formatPeerDisplayForYak high risk = %q", gotHighRisk)
+	}
+
 	gotRegion := formatPeerDisplayForYak("13106685767", phonebook.Info{
 		Region:  "广东 佛山",
 		Carrier: "中国联通",

@@ -64,8 +64,28 @@ type OnlineInfo struct {
 }
 
 type onlineCall struct {
-	done chan struct{}
-	res  OnlineInfo
+	done       chan struct{}
+	mu         sync.Mutex
+	txMobile   []byte
+	txLandline []byte
+	areaRaw    []byte
+	tminiRaw   []byte
+	res        OnlineInfo
+}
+
+func (c *onlineCall) partialSnapshot() (OnlineInfo, bool) {
+	c.mu.Lock()
+	txMobile := c.txMobile
+	txLandline := c.txLandline
+	areaRaw := c.areaRaw
+	tminiRaw := c.tminiRaw
+	c.mu.Unlock()
+
+	out := parseOnlineResponses(txMobile, txLandline, areaRaw, tminiRaw)
+	if out.TencentCode != nil || out.TencentText != "" || out.Area360 != nil || out.Tmini != nil {
+		return out, true
+	}
+	return OnlineInfo{}, false
 }
 
 var (
@@ -252,6 +272,9 @@ func LookupOnline(ctx context.Context, number string, forceRefresh bool) (Info, 
 		return decide(raw, key, shape, geo, &yp, nil), true
 	}
 
+	geo := lookupOfflineGeo(shape, key)
+	needArea360 := geo == nil || geo.Region() == ""
+
 	var onlinePtr *OnlineInfo
 	if !forceRefresh {
 		if cached, ok := getCachedOnline(key); ok {
@@ -264,14 +287,11 @@ func LookupOnline(ctx context.Context, number string, forceRefresh bool) (Info, 
 			ctx, cancel = context.WithTimeout(context.Background(), OnlineTimeout())
 			defer cancel()
 		}
-		res := fetchOnlineDedup(ctx, key, shape)
-		if res.CheckedAt > 0 {
-			setCachedOnline(key, res)
+		if res, hasOnline := fetchOnlineDedup(ctx, key, shape, needArea360, forceRefresh); hasOnline {
 			onlinePtr = &res
 		}
 	}
 
-	geo := lookupOfflineGeo(shape, key)
 	info := decide(raw, key, shape, geo, nil, onlinePtr)
 	if info.Tag == "" && info.Verdict == "" {
 		return Info{}, false
@@ -312,43 +332,55 @@ func WarmOnlineAsync(number string) {
 		return
 	}
 
+	geo := lookupOfflineGeo(shape, key)
+	needArea360 := geo == nil || geo.Region() == ""
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), OnlineTimeout())
 		defer cancel()
-		res := fetchOnlineDedup(ctx, key, shape)
-		if res.CheckedAt > 0 {
-			setCachedOnline(key, res)
-		}
+		_, _ = fetchOnlineDedup(ctx, key, shape, needArea360, false)
 	}()
 }
 
-func fetchOnlineDedup(ctx context.Context, key, shape string) OnlineInfo {
+func fetchOnlineDedup(ctx context.Context, key, shape string, needArea360, forceRefresh bool) (OnlineInfo, bool) {
 	onlineInflightMu.Lock()
-	if call, ok := onlineInflight[key]; ok {
+	var call *onlineCall
+	if !forceRefresh {
+		call = onlineInflight[key]
+	}
+	if call == nil {
+		call = &onlineCall{done: make(chan struct{})}
+		onlineInflight[key] = call
 		onlineInflightMu.Unlock()
-		select {
-		case <-call.done:
-			return call.res
-		case <-ctx.Done():
-			return OnlineInfo{}
-		}
-	}
-	call := &onlineCall{done: make(chan struct{})}
-	onlineInflight[key] = call
-	onlineInflightMu.Unlock()
 
-	call.res = fetchOnline(ctx, key, shape)
-	close(call.done)
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), OnlineTimeout())
+			defer cancel()
+			res := fetchOnline(bgCtx, key, shape, needArea360, call)
+			call.res = res
+			if res.CheckedAt > 0 {
+				setCachedOnline(key, res)
+			}
+			close(call.done)
 
-	onlineInflightMu.Lock()
-	if onlineInflight[key] == call {
-		delete(onlineInflight, key)
+			onlineInflightMu.Lock()
+			if onlineInflight[key] == call {
+				delete(onlineInflight, key)
+			}
+			onlineInflightMu.Unlock()
+		}()
+	} else {
+		onlineInflightMu.Unlock()
 	}
-	onlineInflightMu.Unlock()
-	return call.res
+
+	select {
+	case <-call.done:
+		return call.res, call.res.CheckedAt > 0
+	case <-ctx.Done():
+		return call.partialSnapshot()
+	}
 }
 
-func fetchOnline(ctx context.Context, key, shape string) OnlineInfo {
+func fetchOnline(ctx context.Context, key, shape string, needArea360 bool, call *onlineCall) OnlineInfo {
 	escaped := url.QueryEscape(key)
 	client := &http.Client{Timeout: OnlineTimeout()}
 	if dl, ok := ctx.Deadline(); ok {
@@ -371,6 +403,11 @@ func fetchOnline(ctx context.Context, key, shape string) OnlineInfo {
 		go func() {
 			defer wg.Done()
 			txMobile = httpGetOptional(ctx, client, strings.TrimRight(tencentBaseURL, "/")+"/core/sjg/moblie_phone_type?phone="+escaped+"&callback=cb", tencentAuditReferer)
+			if call != nil && len(txMobile) > 0 {
+				call.mu.Lock()
+				call.txMobile = txMobile
+				call.mu.Unlock()
+			}
 		}()
 	}
 	if shape == "landline" {
@@ -378,16 +415,34 @@ func fetchOnline(ctx context.Context, key, shape string) OnlineInfo {
 		go func() {
 			defer wg.Done()
 			txLandline = httpGetOptional(ctx, client, strings.TrimRight(tencentBaseURL, "/")+"/core/sjg/phone_type_uncode?phone="+escaped+"&callback=cb", tencentAuditReferer)
+			if call != nil && len(txLandline) > 0 {
+				call.mu.Lock()
+				call.txLandline = txLandline
+				call.mu.Unlock()
+			}
 		}()
 	}
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		areaRaw = httpGetOptional(ctx, client, strings.TrimRight(area360BaseURL, "/")+"/phonearea.php?number="+escaped, "")
-	}()
+	if needArea360 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			areaRaw = httpGetOptional(ctx, client, strings.TrimRight(area360BaseURL, "/")+"/phonearea.php?number="+escaped, "")
+			if call != nil && len(areaRaw) > 0 {
+				call.mu.Lock()
+				call.areaRaw = areaRaw
+				call.mu.Unlock()
+			}
+		}()
+	}
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		tminiRaw = httpGetOptional(ctx, client, strings.TrimRight(tminiBaseURL, "/")+"/api/PhoneInfo?phone="+escaped, "")
+		if call != nil && len(tminiRaw) > 0 {
+			call.mu.Lock()
+			call.tminiRaw = tminiRaw
+			call.mu.Unlock()
+		}
 	}()
 	wg.Wait()
 
