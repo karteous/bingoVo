@@ -769,7 +769,7 @@ export default function SmsPage() {
                 onChange={(id) => void selectDevice(id)}
                 options={deviceSelectOptions}
                 placeholder={t("选择设备")}
-                className="!w-auto [&>button]:h-[34px] [&>button]:w-auto [&>button]:max-w-full [&>button]:rounded-full [&>button]:border-transparent [&>button]:bg-gray-200/75 [&>button]:px-3 [&>button]:text-xs dark:[&>button]:bg-white/10 dark:[&>button]:hover:bg-white/15"
+                className="!w-auto [&>button]:h-8 [&>button]:w-auto [&>button]:max-w-full [&>button]:rounded-lg [&>button]:border-gray-200/80 [&>button]:bg-white/80 [&>button]:px-3 [&>button]:text-xs dark:[&>button]:border-white/10 dark:[&>button]:bg-white/5 dark:[&>button]:hover:bg-white/10"
               />
             </div>
           ) : (
@@ -782,7 +782,7 @@ export default function SmsPage() {
               onClick={refreshAll}
               title={t("刷新")}
               aria-label={t("刷新")}
-              className="flex !h-[34px] !w-[34px] !min-h-0 !min-w-0 shrink-0 items-center justify-center rounded-full bg-gray-200/75 !p-0 text-gray-700 transition hover:bg-gray-300/80 active:scale-95 disabled:opacity-50 dark:bg-white/10 dark:text-gray-200 dark:hover:bg-white/15"
+              className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-gray-200/80 bg-white/80 text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 active:scale-95 disabled:opacity-50 dark:border-white/10 dark:bg-white/5 dark:text-gray-300 dark:hover:bg-white/10 dark:hover:text-white"
             >
               <ArrowSyncRegular className={cx("text-base transition-transform duration-500", contactsLoading && "animate-spin")} />
             </button>
@@ -791,7 +791,7 @@ export default function SmsPage() {
               onClick={() => setExportOpen(true)}
               title={t("导出短信")}
               aria-label={t("导出短信")}
-              className="flex !h-[34px] !w-[34px] !min-h-0 !min-w-0 shrink-0 items-center justify-center rounded-full bg-gray-200/75 !p-0 text-gray-700 transition hover:bg-gray-300/80 active:scale-95 dark:bg-white/10 dark:text-gray-200 dark:hover:bg-white/15"
+              className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-gray-200/80 bg-white/80 text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 active:scale-95 dark:border-white/10 dark:bg-white/5 dark:text-gray-300 dark:hover:bg-white/10 dark:hover:text-white"
             >
               <ArrowDownloadRegular className="text-base" />
             </button>
@@ -800,9 +800,13 @@ export default function SmsPage() {
               onClick={openNewSms}
               title={t("新建短信")}
               aria-label={t("新建短信")}
-              className="flex !h-[34px] !w-[34px] !min-h-0 !min-w-0 shrink-0 items-center justify-center rounded-full bg-[#007AFF] !p-0 text-white shadow-sm transition hover:brightness-110 active:scale-95"
+              className={cx(
+                "inline-flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-[#0ea5e9] text-xs font-medium text-white shadow-xs transition hover:bg-[#38bdf8] active:scale-95",
+                isMobile ? "w-8 px-0" : "px-3",
+              )}
             >
               <ComposeRegular className="text-base" />
+              {!isMobile ? <span>{t("新建短信")}</span> : null}
             </button>
           </div>
         </div>
@@ -837,54 +841,69 @@ export default function SmsPage() {
         ) : null}
         <div className="sms-main-layout">
           {isDesktop ? (
-            <div className="flex min-h-0 flex-col border-r border-gray-100 dark:border-white/10">
-              <div className="border-b border-gray-100 p-4 dark:border-white/10">
-                <div className="text-xs font-bold uppercase tracking-wider text-gray-500">{t("设备")}</div>
+            <div className="flex min-h-0 flex-col border-r border-gray-200/70 dark:border-white/10">
+              <div className="flex h-14 shrink-0 items-center justify-between border-b border-gray-200/70 px-4 dark:border-white/10">
+                <span className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                  {t("设备")}
+                </span>
+                <span className="rounded-md bg-gray-100 px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-gray-500 dark:bg-white/[0.06] dark:text-gray-400">
+                  {devices.length}
+                </span>
               </div>
               <div className="min-h-0 flex-1 overflow-auto">
-                <div className="space-y-1 p-3">
-                  {deviceFilters.map((d) => (
-                    <button
-                      key={d.id}
-                      type="button"
-                      onClick={() => void selectDevice(d.id)}
-                      className={cx(
-                        "flex w-full items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left transition-all",
-                        selectedDevice === d.id
-                          ? "border-indigo-200 bg-indigo-50/70 dark:border-indigo-500/30 dark:bg-indigo-500/10"
-                          : "border-transparent hover:bg-gray-50/60 dark:hover:bg-white/5",
-                      )}
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-sm font-bold text-gray-800 dark:text-gray-100">{d.label}</div>
-                        <div className="truncate text-xs text-gray-400">{d.id === "all" ? t("汇总全部设备检测记录") : d.id}</div>
-                      </div>
-                      {d.id !== "all" ? (
-                        <span className={cx("h-2 w-2 shrink-0 rounded-full", d.healthy ? "bg-green-500" : "bg-red-500")} />
-                      ) : null}
-                    </button>
-                  ))}
+                <div className="flex flex-col gap-1 p-2">
+                  {deviceFilters.map((d) => {
+                    const active = selectedDevice === d.id;
+                    return (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => void selectDevice(d.id)}
+                        className={cx(
+                          "flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors",
+                          active
+                            ? "bg-sky-500/12 text-sky-700 ring-1 ring-inset ring-sky-500/25 dark:bg-sky-500/15 dark:text-sky-200 dark:ring-sky-400/25"
+                            : "text-gray-700 hover:bg-gray-100/75 dark:text-gray-200 dark:hover:bg-white/[0.05]",
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[13px] font-medium">{d.label}</div>
+                          <div className="truncate text-[11px] text-gray-400 dark:text-gray-500">
+                            {d.id === "all" ? t("汇总全部设备检测记录") : d.id}
+                          </div>
+                        </div>
+                        {d.id !== "all" ? (
+                          <span
+                            className={cx(
+                              "size-2 shrink-0 rounded-full",
+                              d.healthy ? "bg-emerald-500" : "bg-rose-500",
+                            )}
+                          />
+                        ) : null}
+                      </button>
+                    );
+                  })}
                 </div>
                 {showSubscriptionBar ? (
-                  <div className="border-t border-gray-100 dark:border-white/10">
-                    <div className="px-4 pb-2 pt-3 text-xs font-bold uppercase tracking-wider text-gray-500">
+                  <div className="border-t border-gray-200/70 dark:border-white/10">
+                    <div className="px-4 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
                       {t("本机号码")}
                     </div>
-                    <div role="tablist" aria-label={t("按本机号码筛选")} className="space-y-1 px-3 pb-3">
+                    <div role="tablist" aria-label={t("按本机号码筛选")} className="flex flex-col gap-1 p-2">
                       <button
                         type="button"
                         role="tab"
                         aria-selected={selectedSubscription === "all"}
                         onClick={() => selectSubscription("all")}
                         className={cx(
-                          "flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-all",
+                          "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors",
                           selectedSubscription === "all"
-                            ? "border-indigo-200 bg-indigo-50/70 text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200"
-                            : "border-transparent text-gray-700 hover:bg-gray-50/60 dark:text-gray-200 dark:hover:bg-white/5",
+                            ? "bg-sky-500/12 text-sky-700 ring-1 ring-inset ring-sky-500/25 dark:bg-sky-500/15 dark:text-sky-200 dark:ring-sky-400/25"
+                            : "text-gray-700 hover:bg-gray-100/75 dark:text-gray-200 dark:hover:bg-white/[0.05]",
                         )}
                       >
-                        <span className="truncate text-sm font-semibold">{t("全部号码")}</span>
-                        <span className="shrink-0 font-mono text-xs opacity-70">{contacts.length}</span>
+                        <span className="truncate text-[13px] font-medium">{t("全部号码")}</span>
+                        <span className="shrink-0 font-mono text-[11px] tabular-nums opacity-70">{contacts.length}</span>
                       </button>
                       {subscriptionOptions.map((opt) => {
                         const active = selectedSubscription === opt.id;
@@ -898,22 +917,22 @@ export default function SmsPage() {
                             onClick={() => selectSubscription(active ? "all" : opt.id)}
                             title={`${opt.label} (${opt.threadCount})`}
                             className={cx(
-                              "flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-all",
+                              "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors",
                               active
                                 ? accent.pillActive
-                                : "border-transparent text-gray-700 hover:bg-gray-50/60 dark:text-gray-200 dark:hover:bg-white/5",
+                                : "border-transparent text-gray-700 hover:bg-gray-100/75 dark:text-gray-200 dark:hover:bg-white/[0.05]",
                             )}
                           >
                             <div className="flex min-w-0 items-center gap-2">
                               <span
-                                className={cx("h-2 w-2 shrink-0 rounded-full", opt.known ? accent.dot : "bg-gray-400")}
+                                className={cx("size-2 shrink-0 rounded-full", opt.known ? accent.dot : "bg-gray-400")}
                               />
                               <span className="truncate font-mono text-xs font-medium">{opt.label}</span>
                               {opt.unreadCount > 0 ? (
-                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500" />
+                                <span className="size-1.5 shrink-0 rounded-full bg-sky-500" />
                               ) : null}
                             </div>
-                            <span className="shrink-0 font-mono text-xs opacity-70">{opt.threadCount}</span>
+                            <span className="shrink-0 font-mono text-[11px] tabular-nums opacity-70">{opt.threadCount}</span>
                           </button>
                         );
                       })}

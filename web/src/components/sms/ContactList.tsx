@@ -87,95 +87,99 @@ export function ContactList(props: ContactListProps) {
   const showSubscriptionBar = isMobile && shouldShowSubscriptionBar(subscriptionOptions, selectedSubscription);
 
   return (
-    <div className={cx("flex min-h-0 min-w-0 flex-col", isDesktop && "border-r border-gray-100 dark:border-white/10")}>
-      {/* iOS Search Header */}
-      <div className="border-b border-gray-100 px-3.5 py-3 dark:border-white/10">
-        <div className="relative flex items-center">
+    <div className={cx("flex min-h-0 min-w-0 flex-col", isDesktop && "border-r border-gray-200/70 dark:border-white/10")}>
+      {/* Search Header aligned to h-14 */}
+      <div className="flex h-14 shrink-0 items-center border-b border-gray-200/70 px-3 dark:border-white/10">
+        <div className="relative flex w-full items-center">
           <SearchRegular className="pointer-events-none absolute left-3 text-base text-gray-400" />
           <input
             type="search"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             placeholder={t("搜索联系人/内容/本机号码")}
-            className="h-9 w-full rounded-xl bg-gray-100/90 pl-9 pr-3 text-sm text-gray-900 outline-none transition placeholder:text-gray-400 focus:ring-2 focus:ring-[#007AFF]/30 dark:bg-white/[0.08] dark:text-white dark:placeholder:text-gray-500"
+            className="h-9 w-full rounded-lg border border-gray-200/80 bg-gray-50/70 pl-9 pr-3 text-sm text-gray-900 outline-none transition placeholder:text-gray-400 focus:border-[#0ea5e9] focus:bg-white focus:ring-2 focus:ring-[#0ea5e9]/15 dark:border-white/10 dark:bg-white/[0.05] dark:text-white dark:placeholder:text-gray-500 dark:focus:border-[#38bdf8] dark:focus:bg-white/[0.08]"
           />
         </div>
-        {categoryOptions.length > 1 ? (
-          <div className="mt-2 flex max-h-20 flex-wrap items-center gap-1.5 overflow-y-auto pt-0.5">
-            {categoryOptions.map((opt) => {
-              const active = selectedCategory === opt.id;
-              const style = opt.id !== "all" && opt.id !== "unclassified" ? categoryStyle(opt.id) : null;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => onSelectCategory(active && opt.id !== "all" ? "all" : opt.id)}
-                  className={cx(
-                    "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-all",
-                    active
-                      ? "border-[#007AFF]/40 bg-[#007AFF]/12 text-[#007AFF] dark:border-[#0A84FF]/40 dark:bg-[#0A84FF]/20 dark:text-[#64D2FF]"
-                      : "border-gray-200/80 bg-gray-50/70 text-gray-600 hover:bg-gray-100/80 dark:border-white/10 dark:bg-white/5 dark:text-gray-300 dark:hover:bg-white/10",
-                  )}
-                >
-                  {style ? <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", style.dot)} /> : null}
-                  <span>{opt.label}</span>
-                  <span className="font-mono text-[10px] opacity-70">{opt.count}</span>
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
-        {showSubscriptionBar ? (
-          <div
-            role="tablist"
-            aria-label={t("按本机号码筛选")}
-            className="mt-2 flex max-h-24 flex-wrap items-center gap-1.5 overflow-y-auto pt-0.5"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={selectedSubscription === "all"}
-              onClick={() => onSelectSubscription("all")}
-              className={cx(
-                "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-all",
-                selectedSubscription === "all"
-                  ? "border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-400/40 dark:bg-indigo-500/15 dark:text-indigo-200"
-                  : "border-gray-200/80 bg-gray-50/70 text-gray-600 hover:bg-gray-100/80 dark:border-white/10 dark:bg-white/5 dark:text-gray-300 dark:hover:bg-white/10",
-              )}
-            >
-              <span>{t("全部号码")}</span>
-              <span className="font-mono text-[10px] opacity-70">{totalThreadCount}</span>
-            </button>
-            {subscriptionOptions.map((opt) => {
-              const active = selectedSubscription === opt.id;
-              const accent = SUBSCRIPTION_ACCENTS[opt.accentIndex] ?? SUBSCRIPTION_ACCENTS[0];
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => onSelectSubscription(active ? "all" : opt.id)}
-                  title={`${opt.label} (${opt.threadCount})`}
-                  className={cx(
-                    "inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-all",
-                    active
-                      ? accent.pillActive
-                      : "border-gray-200/80 bg-gray-50/70 text-gray-600 hover:bg-gray-100/80 dark:border-white/10 dark:bg-white/5 dark:text-gray-300 dark:hover:bg-white/10",
-                  )}
-                >
-                  <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", opt.known ? accent.dot : "bg-gray-400")} />
-                  <span className="truncate font-mono">{opt.label}</span>
-                  <span className="font-mono text-[10px] opacity-70">{opt.threadCount}</span>
-                  {opt.unreadCount > 0 ? (
-                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500" />
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
       </div>
+      {(categoryOptions.length > 1 || showSubscriptionBar) ? (
+        <div className="flex shrink-0 flex-col gap-2 border-b border-gray-200/70 px-3 py-2 dark:border-white/10">
+          {categoryOptions.length > 1 ? (
+            <div className="flex max-h-20 flex-wrap items-center gap-1 overflow-y-auto">
+              {categoryOptions.map((opt) => {
+                const active = selectedCategory === opt.id;
+                const style = opt.id !== "all" && opt.id !== "unclassified" ? categoryStyle(opt.id) : null;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onSelectCategory(active && opt.id !== "all" ? "all" : opt.id)}
+                    className={cx(
+                      "inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                      active
+                        ? "border-sky-500/30 bg-sky-500/12 text-sky-700 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300"
+                        : "border-gray-200/80 bg-gray-50/70 text-gray-600 hover:bg-gray-100 dark:border-white/10 dark:bg-white/[0.04] dark:text-gray-300 dark:hover:bg-white/[0.08]",
+                    )}
+                  >
+                    {style ? <span className={cx("size-1.5 shrink-0 rounded-full", style.dot)} /> : null}
+                    <span>{opt.label}</span>
+                    <span className="font-mono text-[10px] tabular-nums opacity-70">{opt.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+          {showSubscriptionBar ? (
+            <div
+              role="tablist"
+              aria-label={t("按本机号码筛选")}
+              className="flex max-h-24 flex-wrap items-center gap-1 overflow-y-auto"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedSubscription === "all"}
+                onClick={() => onSelectSubscription("all")}
+                className={cx(
+                  "inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                  selectedSubscription === "all"
+                    ? "border-sky-500/30 bg-sky-500/12 text-sky-700 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300"
+                    : "border-gray-200/80 bg-gray-50/70 text-gray-600 hover:bg-gray-100 dark:border-white/10 dark:bg-white/[0.04] dark:text-gray-300 dark:hover:bg-white/[0.08]",
+                )}
+              >
+                <span>{t("全部号码")}</span>
+                <span className="font-mono text-[10px] tabular-nums opacity-70">{totalThreadCount}</span>
+              </button>
+              {subscriptionOptions.map((opt) => {
+                const active = selectedSubscription === opt.id;
+                const accent = SUBSCRIPTION_ACCENTS[opt.accentIndex] ?? SUBSCRIPTION_ACCENTS[0];
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => onSelectSubscription(active ? "all" : opt.id)}
+                    title={`${opt.label} (${opt.threadCount})`}
+                    className={cx(
+                      "inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                      active
+                        ? accent.pillActive
+                        : "border-gray-200/80 bg-gray-50/70 text-gray-600 hover:bg-gray-100 dark:border-white/10 dark:bg-white/[0.04] dark:text-gray-300 dark:hover:bg-white/[0.08]",
+                    )}
+                  >
+                    <span className={cx("size-1.5 shrink-0 rounded-full", opt.known ? accent.dot : "bg-gray-400")} />
+                    <span className="truncate font-mono">{opt.label}</span>
+                    <span className="font-mono text-[10px] tabular-nums opacity-70">{opt.threadCount}</span>
+                    {opt.unreadCount > 0 ? (
+                      <span className="size-1.5 shrink-0 rounded-full bg-sky-500" />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       {loading && totalThreadCount === 0 ? (
         <ListSkeleton rows={10} />
       ) : contacts.length === 0 ? (
@@ -191,25 +195,20 @@ export function ContactList(props: ContactListProps) {
           />
         </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-auto">
-          {contacts.map((thread) => {
-            const unread = isUnread(thread);
-            const active = activeKey === thread.key;
-            const avatarLabel = peerAvatarText(thread.peer);
-            return (
-              <div
-                key={thread.key}
-                className={cx(
-                  "sms-thread-item-shell relative",
-                  active && "sms-thread-item-shell-active",
-                )}
-              >
+        <div className="min-h-0 flex-1 overflow-auto p-2">
+          <div className="flex flex-col gap-1">
+            {contacts.map((thread) => {
+              const unread = isUnread(thread);
+              const active = activeKey === thread.key;
+              const avatarLabel = peerAvatarText(thread.peer);
+              return (
                 <div
+                  key={thread.key}
                   className={cx(
-                    "sms-thread-row group flex items-center gap-2.5 px-3 py-2.5 transition-colors",
+                    "sms-thread-row group relative flex items-center gap-2 rounded-lg px-2.5 py-2.5 transition-colors",
                     active
-                      ? "bg-[#007AFF]/10 dark:bg-[#007AFF]/20"
-                      : "hover:bg-gray-50/80 active:bg-gray-100/80 dark:hover:bg-white/[0.04] dark:active:bg-white/[0.07]",
+                      ? "bg-sky-500/12 ring-1 ring-inset ring-sky-500/25 dark:bg-sky-500/15 dark:ring-sky-400/25"
+                      : "hover:bg-gray-100/75 active:bg-gray-200/60 dark:hover:bg-white/[0.05] dark:active:bg-white/[0.08]",
                   )}
                   onPointerDown={(e) => onRowPointerDown(thread, e)}
                   onPointerMove={onRowPointerMove}
@@ -218,42 +217,39 @@ export function ContactList(props: ContactListProps) {
                 >
                   <button
                     type="button"
-                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
                     onClick={() => onSelect(thread.key)}
                   >
-                    {/* iOS Unread Blue Dot */}
                     <span
                       className={cx(
-                        "h-2.5 w-2.5 shrink-0 rounded-full transition-opacity",
-                        unread ? "bg-[#007AFF]" : "bg-transparent",
+                        "size-1.5 shrink-0 rounded-full transition-opacity",
+                        unread ? "bg-sky-500" : "bg-transparent",
                       )}
                     />
 
-                    {/* iOS Contact Avatar */}
                     <PeerAvatar
                       avatarUrl={thread.peerInfo?.avatarUrl}
                       alt={thread.peerInfo?.name || thread.peer}
-                      sizeClass="h-11 w-11"
-                      fallbackClassName="bg-gradient-to-b from-gray-300 to-gray-400 text-sm font-semibold text-white shadow-inner dark:from-white/20 dark:to-white/10"
-                      fallback={avatarLabel || <PersonRegular className="text-lg" />}
+                      sizeClass="size-10"
+                      fallbackClassName="bg-gradient-to-b from-gray-300 to-gray-400 text-xs font-semibold text-white shadow-inner dark:from-white/20 dark:to-white/10"
+                      fallback={avatarLabel || <PersonRegular className="text-base" />}
                     />
 
-                    {/* Content */}
                     <div
                       className={cx(
-                        "min-w-0 flex-1 border-b border-gray-100 pb-2.5 pt-0.5 transition-[padding] duration-150 dark:border-white/[0.07]",
+                        "min-w-0 flex-1 transition-[padding] duration-150",
                         !isMobile && (canHover ? "group-hover:pr-9 group-focus-within:pr-9" : "pr-9"),
                       )}
                     >
-                      <div className="flex items-baseline justify-between gap-2">
+                      <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="truncate text-[15px] font-semibold tracking-tight text-gray-900 dark:text-white">
+                          <span className="truncate text-sm font-semibold tracking-tight text-gray-900 dark:text-white">
                             {thread.peer}
                           </span>
                           {thread.peerInfo?.tag ? (
                             <span
                               className={cx(
-                                "max-w-[110px] shrink-0 truncate rounded-full px-1.5 py-0.2 text-[10px] font-medium",
+                                "max-w-[100px] shrink-0 truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-none",
                                 phoneRiskBadgeClass(thread.peerInfo.risk),
                               )}
                               title={thread.peerInfo.verdict || thread.peerInfo.tag}
@@ -264,7 +260,7 @@ export function ContactList(props: ContactListProps) {
                           {thread.lastCategory ? (
                             <span
                               className={cx(
-                                "shrink-0 rounded-full border px-1.5 py-0.2 text-[10px] font-medium",
+                                "shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none",
                                 categoryStyle(thread.lastCategory).chip,
                               )}
                             >
@@ -272,12 +268,12 @@ export function ContactList(props: ContactListProps) {
                             </span>
                           ) : null}
                         </div>
-                        <div className="flex shrink-0 items-center gap-1 text-xs text-gray-400 dark:text-gray-500">
+                        <div className="flex shrink-0 items-center gap-1 text-[11px] text-gray-400 dark:text-gray-500">
                           <span className="tabular-nums">{timeLabel(thread.lastTs)}</span>
-                          <ChevronRightRegular className="text-xs opacity-60" />
+                          {isMobile ? <ChevronRightRegular className="text-xs opacity-60" /> : null}
                         </div>
                       </div>
-                      <div className="mt-0.5 line-clamp-2 min-h-[2.25em] text-[13px] leading-[1.35] text-gray-500 dark:text-gray-400">
+                      <div className="mt-1 line-clamp-2 text-xs leading-relaxed text-gray-500 dark:text-gray-400">
                         {thread.lastMessage}
                       </div>
                     </div>
@@ -294,16 +290,16 @@ export function ContactList(props: ContactListProps) {
                         onDelete(thread);
                       }}
                       className={cx(
-                        "sms-danger-ghost-btn sms-delete-trigger sms-thread-delete-btn",
+                        "sms-danger-ghost-btn sms-delete-trigger sms-thread-delete-btn cursor-pointer",
                         !canHover && "sms-delete-visible",
                       )}
                       icon={<DeleteRegular />}
                     />
                   )}
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

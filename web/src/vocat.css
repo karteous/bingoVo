@@ -420,19 +420,9 @@ html.dark .glass-modal {
 .sms-page { container-type: inline-size; }
 .sms-main-layout { display: grid; grid-template-columns: minmax(0, 1fr); height: 100%; min-height: 0; }
 .sms-msg-wrapper { width: 100%; max-width: min(620px, 88%); }
-.sms-delete-trigger { width: 28px; height: 28px; padding: 0; }
+.sms-delete-trigger { width: 28px; height: 28px; padding: 0; border-radius: 0.375rem; }
 .sms-thread-row { position: relative; }
-.sms-thread-item-shell { transition: background-color 0.16s ease, border-color 0.16s ease; }
-.sms-thread-item-shell-active {
-  background: color-mix(in srgb, var(--color-primary, #0ea5e9) 10%, transparent);
-  position: relative; z-index: 1;
-}
-.sms-thread-item-shell-active::before {
-  content: ""; position: absolute; left: 0; right: 0; top: -1px; height: 1px;
-  background: color-mix(in srgb, var(--color-primary, #0ea5e9) 10%, transparent);
-}
-.sms-thread-row-active { background: transparent; }
-.sms-thread-delete-btn { position: absolute; right: 16px; top: 50%; transform: translate(10px, -50%); z-index: 3; }
+.sms-thread-delete-btn { position: absolute; right: 10px; top: 50%; transform: translate(6px, -50%); z-index: 3; }
 .sms-thread-meta { transition: transform 0.2s ease; }
 .sms-message-delete-btn { flex: 0 0 auto; }
 .sms-delete-visible { opacity: 1 !important; pointer-events: auto !important; }
