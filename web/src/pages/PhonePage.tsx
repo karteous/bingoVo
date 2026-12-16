@@ -196,6 +196,21 @@ function formatDuration(sec: number): string {
   return `${m}:${s}`;
 }
 
+function formatRecordDuration(sec: number, lang: string): string {
+  const total = Math.max(0, Math.floor(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (lang === "zh") {
+    if (h > 0) return m > 0 ? `${h}小时${m}分` : `${h}小时`;
+    if (m > 0) return s > 0 ? `${m}分${s}秒` : `${m}分`;
+    return `${s}秒`;
+  }
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  return `${s}s`;
+}
+
 function formatRecordTime(unixSec: number): string {
   if (!unixSec) return "--";
   const d = new Date(unixSec * 1000);
@@ -222,7 +237,7 @@ function deviceLineInfo(d: DeviceListItem) {
 }
 
 export default function PhonePage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [devices, setDevices] = useState<DeviceListItem[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
   const [dialNumber, setDialNumber] = useState("");
@@ -1253,29 +1268,30 @@ export default function PhonePage() {
                             ) : null}
                           </div>
 
-                          {geoText ? (
+                          {(geoText || rec.durationSeconds > 0 || isMissed) ? (
                             <div
-                              className="mt-0.5 truncate text-[11px] text-gray-500 tabular-nums dark:text-gray-400"
+                              className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-gray-500 tabular-nums dark:text-gray-400"
                               title={lineHint}
                             >
-                              {geoText}
+                              {geoText ? <span className="truncate">{geoText}</span> : null}
+                              {geoText && (rec.durationSeconds > 0 || isMissed) ? (
+                                <span className="shrink-0 opacity-60">·</span>
+                              ) : null}
+                              {rec.durationSeconds > 0 ? (
+                                <span className="shrink-0 text-gray-400 dark:text-gray-500">
+                                  {t("时长")} {formatRecordDuration(rec.durationSeconds, lang)}
+                                </span>
+                              ) : isMissed ? (
+                                <span className="shrink-0 text-[#FF3B30]/90 dark:text-[#FF453A]/90">{t("未接")}</span>
+                              ) : null}
                             </div>
                           ) : null}
                         </div>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-2.5" onClick={(e) => e.stopPropagation()}>
-                        <div className="w-12 text-right tabular-nums">
-                          <div className="text-xs font-medium text-gray-600 dark:text-gray-300">
-                            {formatRecordTime(rec.startedAt)}
-                          </div>
-                          {rec.durationSeconds > 0 ? (
-                            <div className="text-[11px] text-gray-400 dark:text-gray-500">
-                              {formatDuration(rec.durationSeconds)}
-                            </div>
-                          ) : isMissed ? (
-                            <div className="text-[11px] text-[#FF3B30]/90 dark:text-[#FF453A]/90">{t("未接")}</div>
-                          ) : null}
+                        <div className="whitespace-nowrap text-right text-xs font-medium text-gray-500 tabular-nums dark:text-gray-400">
+                          {formatRecordTime(rec.startedAt)}
                         </div>
 
                         <div className="flex items-center gap-1">

@@ -1768,4 +1768,6 @@ export const EN_DICT: Record<string, string> = {
   "已接管通话": "Call taken over",
   "AI 正在接听": "AI answering",
   "暂无对话记录": "No transcript",
+  "时长": "Duration",
+  "未接": "Missed",
 };
