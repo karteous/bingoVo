@@ -79,16 +79,19 @@ function DeleteMsgButton({
 }) {
   const { t } = useI18n();
   return (
-    <Button
-      variant="text"
-      size="small"
-      loading={loading}
+    <button
+      type="button"
+      disabled={loading}
       aria-label={t("删除短信 ") + id}
       title={t("删除短信")}
       onClick={onDelete}
-      className={cx("sms-danger-ghost-btn sms-delete-trigger sms-message-delete-btn", !canHover && "sms-delete-visible")}
-      icon={<DeleteRegular />}
-    />
+      className={cx(
+        "sms-delete-trigger sms-message-delete-btn inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-gray-400 transition-all duration-150 hover:bg-rose-500/12 hover:text-rose-600 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 dark:text-gray-500 dark:hover:bg-rose-500/15 dark:hover:text-rose-400",
+        !canHover && "sms-delete-visible",
+      )}
+    >
+      {loading ? <Spinner className="size-3.5 text-current" /> : <DeleteRegular className="text-sm" />}
+    </button>
   );
 }
 

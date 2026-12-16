@@ -440,28 +440,6 @@ html.dark .glass-modal {
   padding: 12px; display: flex; flex-direction: column; gap: 10px;
 }
 .sms-action-sheet-title { font-size: 12px; font-weight: 700; color: #6b7280; text-align: center; letter-spacing: 0.03em; }
-.sms-danger-ghost-btn {
-  color: #dc2626;
-  border-color: rgba(220, 38, 38, 0.28);
-  background: #fef2f2;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
-}
-.sms-danger-ghost-btn:hover {
-  color: #b91c1c;
-  border-color: rgba(220, 38, 38, 0.45);
-  background: #fee2e2;
-}
-html.dark .sms-danger-ghost-btn {
-  color: #fca5a5;
-  border-color: rgba(248, 113, 113, 0.42);
-  background: #2f181d;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.42);
-}
-html.dark .sms-danger-ghost-btn:hover {
-  color: #fecaca;
-  border-color: rgba(248, 113, 113, 0.65);
-  background: #461e25;
-}
 @container (min-width: 980px) {
   .sms-main-layout { grid-template-columns: clamp(190px, 19cqw, 260px) clamp(260px, 28cqw, 360px) minmax(0, 1fr); }
   .sms-delete-trigger { opacity: 0; pointer-events: none; transition: opacity 0.18s ease, transform 0.2s ease; }

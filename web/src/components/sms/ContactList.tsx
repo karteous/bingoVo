@@ -1,6 +1,6 @@
 import type { PointerEvent } from "react";
 import { ChatMultipleRegular, ChevronRightRegular, DeleteRegular, PersonRegular, SearchRegular } from "@fluentui/react-icons";
-import { Button, EmptyState, ListSkeleton, type SelectOption } from "../ui";
+import { EmptyState, ListSkeleton, Spinner, type SelectOption } from "../ui";
 import { cx } from "../../lib/utils";
 import { PeerAvatar } from "../PeerAvatar";
 import { phoneRiskBadgeClass } from "../../lib/phonebook";
@@ -279,10 +279,9 @@ export function ContactList(props: ContactListProps) {
                     </div>
                   </button>
                   {!isMobile && (
-                    <Button
-                      variant="text"
-                      size="small"
-                      loading={deletingKey === thread.key}
+                    <button
+                      type="button"
+                      disabled={deletingKey === thread.key}
                       aria-label={tl("删除与 ") + thread.peer + tl(" 的对话")}
                       title={tl("删除对话")}
                       onClick={(e) => {
@@ -290,11 +289,16 @@ export function ContactList(props: ContactListProps) {
                         onDelete(thread);
                       }}
                       className={cx(
-                        "sms-danger-ghost-btn sms-delete-trigger sms-thread-delete-btn cursor-pointer",
+                        "sms-delete-trigger sms-thread-delete-btn inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-gray-400 transition-all duration-150 hover:bg-rose-500/12 hover:text-rose-600 active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 dark:text-gray-500 dark:hover:bg-rose-500/15 dark:hover:text-rose-400",
                         !canHover && "sms-delete-visible",
                       )}
-                      icon={<DeleteRegular />}
-                    />
+                    >
+                      {deletingKey === thread.key ? (
+                        <Spinner className="size-3.5 text-current" />
+                      ) : (
+                        <DeleteRegular className="text-sm" />
+                      )}
+                    </button>
                   )}
                 </div>
               );

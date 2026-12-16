@@ -1023,7 +1023,9 @@ export default function SmsPage() {
           <div className="sms-action-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="sms-action-sheet-title">{t("操作")}</div>
             <Button
-              className="sms-danger-ghost-btn !w-full !justify-center"
+              variant="danger"
+              plain
+              block
               icon={<DeleteRegular />}
               onClick={() => void confirmSheetAction()}
             >
