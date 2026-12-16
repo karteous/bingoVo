@@ -93,6 +93,8 @@ export function AuthenticatedShell({
     setMobileOpen(false);
   }, [location.pathname]);
 
+  const isSmsRoute = location.pathname === "/sms" || location.pathname.startsWith("/sms/");
+
   async function onLogout() {
     const ok = await confirmDialog(t("确认退出登录？"), t("提示"), {
       confirmText: t("退出"),
@@ -250,8 +252,13 @@ export function AuthenticatedShell({
             </div>
           </header>
         )}
-        <main className="min-h-0 flex-1 overflow-auto bg-gray-50/50 p-4 dark:bg-transparent sm:p-6">
-          <div className="main-inner mx-auto w-full">
+        <main
+          className={cx(
+            "min-h-0 flex-1 bg-gray-50/50 p-4 dark:bg-transparent sm:p-6",
+            isSmsRoute ? "flex flex-col overflow-hidden" : "overflow-auto",
+          )}
+        >
+          <div className={cx("mx-auto w-full", isSmsRoute ? "flex min-h-0 flex-1 flex-col" : "main-inner")}>
             <ErrorBoundary title={t("页面渲染失败")}>
               <Outlet />
             </ErrorBoundary>

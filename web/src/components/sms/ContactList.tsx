@@ -239,7 +239,12 @@ export function ContactList(props: ContactListProps) {
                     />
 
                     {/* Content */}
-                    <div className="min-w-0 flex-1 border-b border-gray-100 pb-2.5 pt-0.5 dark:border-white/[0.07]">
+                    <div
+                      className={cx(
+                        "min-w-0 flex-1 border-b border-gray-100 pb-2.5 pt-0.5 transition-[padding] duration-150 dark:border-white/[0.07]",
+                        !isMobile && (canHover ? "group-hover:pr-9 group-focus-within:pr-9" : "pr-9"),
+                      )}
+                    >
                       <div className="flex items-baseline justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <span className="truncate text-[15px] font-semibold tracking-tight text-gray-900 dark:text-white">
