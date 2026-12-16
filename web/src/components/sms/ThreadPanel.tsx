@@ -3,7 +3,7 @@ import { ArrowUpRegular, ChevronLeftRegular, CopyRegular, DeleteRegular, Dismiss
 import { Button, EmptyState, Select, Spinner, type SelectOption } from "../ui";
 import { cx } from "../../lib/utils";
 import { PeerAvatar } from "../PeerAvatar";
-import { phoneRiskBadgeClass } from "../../lib/phonebook";
+import { peerDisplayTag, phoneRiskBadgeClass } from "../../lib/phonebook";
 import { categoryStyle } from "../../lib/smsCategories";
 import type { SMSMessage } from "../../types";
 import {
@@ -96,7 +96,7 @@ function DeleteMsgButton({
 }
 
 export function ThreadPanel(props: ThreadPanelProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const {
     isMobile,
     isDesktop,
@@ -144,6 +144,11 @@ export function ThreadPanel(props: ThreadPanelProps) {
     selectedDevice === "all"
       ? t("全部设备")
       : tf("设备：{device}", { device: headerMeta.deviceLabel || selectedDevice });
+  const colon = lang === "zh" ? "：" : ": ";
+  const combinedLineLabel =
+    headerMeta.deviceLabel && headerMeta.subscription
+      ? `${headerMeta.deviceLabel}${colon}${headerMeta.subscription.label}`
+      : headerMeta.subscription?.label || headerMeta.deviceLabel || "";
 
   function onComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
@@ -153,6 +158,7 @@ export function ThreadPanel(props: ThreadPanelProps) {
   }
 
   const avatarText = activeThread ? peerAvatarText(activeThread.peer) : "";
+  const activePeerTag = peerDisplayTag(activeThread?.peerInfo);
   const canSend =
     composer.trim().length > 0 &&
     !sending &&
@@ -212,20 +218,20 @@ export function ThreadPanel(props: ThreadPanelProps) {
                 <span className="truncate text-[13px] font-semibold text-gray-900 dark:text-white">
                   {activeThread.peer}
                 </span>
-                {activeThread.peerInfo?.tag ? (
+                {activePeerTag ? (
                   <span
                     className={cx(
                       "max-w-[140px] shrink-0 truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium",
-                      phoneRiskBadgeClass(activeThread.peerInfo.risk),
+                      phoneRiskBadgeClass(activeThread.peerInfo?.risk),
                     )}
-                    title={activeThread.peerInfo.verdict || activeThread.peerInfo.tag}
+                    title={activeThread.peerInfo?.verdict || activeThread.peerInfo?.tag || activePeerTag}
                   >
-                    {activeThread.peerInfo.tag}
+                    {activePeerTag}
                   </span>
                 ) : null}
               </div>
               <div className="max-w-full truncate text-[10px] text-gray-400">
-                {headerMeta.subscription ? headerMeta.subscription.label : fallbackSubtitle}
+                {combinedLineLabel || fallbackSubtitle}
               </div>
             </div>
             <button
@@ -253,34 +259,45 @@ export function ThreadPanel(props: ThreadPanelProps) {
                   <span className="truncate text-sm font-semibold tracking-tight text-gray-900 dark:text-white">
                     {activeThread?.peer || t("请选择会话")}
                   </span>
-                  {activeThread?.peerInfo?.tag ? (
+                  {activePeerTag ? (
                     <span
                       className={cx(
                         "shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-none",
-                        phoneRiskBadgeClass(activeThread.peerInfo.risk),
+                        phoneRiskBadgeClass(activeThread?.peerInfo?.risk),
                       )}
-                      title={activeThread.peerInfo.verdict || activeThread.peerInfo.tag}
+                      title={activeThread?.peerInfo?.verdict || activeThread?.peerInfo?.tag || activePeerTag}
                     >
-                      {activeThread.peerInfo.tag}
+                      {activePeerTag}
                     </span>
                   ) : null}
                 </div>
-                {activeThread && (headerMeta.subscription || headerMeta.deviceLabel) ? (
-                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-gray-400">
+                {activeThread && combinedLineLabel ? (
+                  <div className="mt-0.5 flex items-center text-[11px] text-gray-400">
                     {headerMeta.subscription && subAccent ? (
                       <span
                         className={cx(
-                          "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.2 font-mono text-[10px] font-medium",
+                          "inline-flex max-w-full items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none",
                           subAccent.badge,
                         )}
                       >
                         <span className={cx("size-1.5 shrink-0 rounded-full", subAccent.dot)} />
-                        <span>{tf("本机：{phone}", { phone: headerMeta.subscription.label })}</span>
+                        <span className="truncate">
+                          {headerMeta.deviceLabel ? (
+                            <>
+                              <span>
+                                {headerMeta.deviceLabel}
+                                {colon}
+                              </span>
+                              <span className="font-mono">{headerMeta.subscription.label}</span>
+                            </>
+                          ) : (
+                            <span className="font-mono">{headerMeta.subscription.label}</span>
+                          )}
+                        </span>
                       </span>
-                    ) : null}
-                    {headerMeta.deviceLabel ? (
-                      <span className="truncate">{tf("设备：{device}", { device: headerMeta.deviceLabel })}</span>
-                    ) : null}
+                    ) : (
+                      <span className="truncate">{combinedLineLabel}</span>
+                    )}
                   </div>
                 ) : (
                   <div className="truncate text-[11px] text-gray-400">{fallbackSubtitle}</div>

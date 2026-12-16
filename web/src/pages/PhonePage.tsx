@@ -18,7 +18,7 @@ import {
 import { api, apiMessage } from "../api";
 import { useI18n } from "../lib/i18n";
 import { PcmCallAudioBridge } from "../lib/pcmAudio";
-import { phoneRiskBadgeClass } from "../lib/phonebook";
+import { hasNotablePeer as isNotablePeer, phoneRiskBadgeClass } from "../lib/phonebook";
 import { CompactAudioPlayer } from "../components/CompactAudioPlayer";
 import { PeerAvatar } from "../components/PeerAvatar";
 import { Modal, Select, message } from "../components/ui";
@@ -1176,9 +1176,7 @@ export default function PhonePage() {
                 const isOutbound = rec.direction === "outbound";
                 const isMissed = !isOutbound && rec.status === "missed";
                 const sum = parseSummaryJson(rec.summaryJson);
-                const hasNotablePeer = Boolean(
-                  rec.peerInfo?.name || (rec.peerInfo?.risk && rec.peerInfo.risk !== "service"),
-                );
+                const hasNotablePeer = isNotablePeer(rec.peerInfo);
                 const isAudioOpen = rec.hasRecording && expandedAudioId === rec.id;
                 const deviceLabel = rec.deviceName || rec.deviceId;
                 const lineHint = [

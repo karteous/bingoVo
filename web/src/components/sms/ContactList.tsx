@@ -3,7 +3,7 @@ import { ChatMultipleRegular, ChevronRightRegular, DeleteRegular, PersonRegular,
 import { EmptyState, ListSkeleton, Spinner, type SelectOption } from "../ui";
 import { cx } from "../../lib/utils";
 import { PeerAvatar } from "../PeerAvatar";
-import { phoneRiskBadgeClass } from "../../lib/phonebook";
+import { peerDisplayTag, phoneRiskBadgeClass } from "../../lib/phonebook";
 import {
   SUBSCRIPTION_ACCENTS,
   shouldShowSubscriptionBar,
@@ -201,6 +201,7 @@ export function ContactList(props: ContactListProps) {
               const unread = isUnread(thread);
               const active = activeKey === thread.key;
               const avatarLabel = peerAvatarText(thread.peer);
+              const peerTag = peerDisplayTag(thread.peerInfo);
               return (
                 <div
                   key={thread.key}
@@ -242,25 +243,25 @@ export function ContactList(props: ContactListProps) {
                       )}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="truncate text-sm font-semibold tracking-tight text-gray-900 dark:text-white">
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <span className="shrink-0 max-w-[62%] truncate text-sm font-semibold tracking-tight text-gray-900 dark:text-white">
                             {thread.peer}
                           </span>
-                          {thread.peerInfo?.tag ? (
+                          {peerTag ? (
                             <span
                               className={cx(
-                                "max-w-[100px] shrink-0 truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-none",
-                                phoneRiskBadgeClass(thread.peerInfo.risk),
+                                "min-w-0 max-w-[84px] truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                                phoneRiskBadgeClass(thread.peerInfo?.risk),
                               )}
-                              title={thread.peerInfo.verdict || thread.peerInfo.tag}
+                              title={thread.peerInfo?.verdict || thread.peerInfo?.tag || peerTag}
                             >
-                              {thread.peerInfo.name || thread.peerInfo.tag}
+                              {peerTag}
                             </span>
                           ) : null}
                           {thread.lastCategory ? (
                             <span
                               className={cx(
-                                "shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                                "min-w-0 shrink-0 truncate rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none",
                                 categoryStyle(thread.lastCategory).chip,
                               )}
                             >

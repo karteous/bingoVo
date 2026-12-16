@@ -1,3 +1,27 @@
+import type { PhoneLookupInfo } from "../types";
+
+export function hasNotablePeer(info?: PhoneLookupInfo): boolean {
+  if (!info) return false;
+  return Boolean(info.name || (info.risk && info.risk !== "service"));
+}
+
+export function peerLocationText(info?: PhoneLookupInfo): string {
+  if (!info) return "";
+  if (info.region) return info.region;
+  const parts = [info.province, info.city].filter(Boolean);
+  return Array.from(new Set(parts)).join(" ");
+}
+
+export function peerDisplayTag(info?: PhoneLookupInfo): string {
+  if (!info) return "";
+  if (info.name) return info.name;
+  if (info.label) return info.label;
+  if (info.risk && info.risk !== "service" && info.risk !== "virtual" && info.tag) {
+    return info.tag;
+  }
+  return peerLocationText(info);
+}
+
 export function phoneRiskBadgeClass(risk?: string): string {
   switch (risk) {
     case "harass":
