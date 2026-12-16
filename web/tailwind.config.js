@@ -30,6 +30,9 @@ export default {
           "monospace",
         ],
       },
+      opacity: {
+        12: "0.12",
+      },
       colors: {
         brand: {
           DEFAULT: "#0ea5e9",
