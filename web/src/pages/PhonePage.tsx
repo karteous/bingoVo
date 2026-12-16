@@ -18,7 +18,12 @@ import {
 import { api, apiMessage } from "../api";
 import { useI18n } from "../lib/i18n";
 import { PcmCallAudioBridge } from "../lib/pcmAudio";
-import { hasNotablePeer as isNotablePeer, phoneRiskBadgeClass } from "../lib/phonebook";
+import {
+  hasNotablePeer as isNotablePeer,
+  peerDisplayTag,
+  peerLocationText,
+  phoneRiskBadgeClass,
+} from "../lib/phonebook";
 import { CompactAudioPlayer } from "../components/CompactAudioPlayer";
 import { PeerAvatar } from "../components/PeerAvatar";
 import { Modal, Select, message } from "../components/ui";
@@ -741,10 +746,12 @@ export default function PhonePage() {
                 <div className="text-2xl font-medium tracking-tight text-gray-900 tabular-nums dark:text-white">
                   {selectedAssistant.number || activeCall?.number || t("未知号码")}
                 </div>
-                {(selectedAssistant.peerInfo || activeCall?.peerInfo)?.tag ? (
+                {peerDisplayTag(selectedAssistant.peerInfo || activeCall?.peerInfo) ? (
                   <div>
-                    <span className="inline-flex items-center rounded-full bg-sky-500/12 px-2.5 py-0.5 text-xs font-medium text-sky-700 dark:text-sky-300">
-                      {(selectedAssistant.peerInfo || activeCall?.peerInfo)?.tag}
+                    <span
+                      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${phoneRiskBadgeClass((selectedAssistant.peerInfo || activeCall?.peerInfo)?.risk)}`}
+                    >
+                      {peerDisplayTag(selectedAssistant.peerInfo || activeCall?.peerInfo)}
                     </span>
                   </div>
                 ) : null}
@@ -891,12 +898,12 @@ export default function PhonePage() {
                   <div className="text-4xl font-medium tracking-tight text-gray-900 tabular-nums dark:text-white">
                     {activeCall.number}
                   </div>
-                  {activeCall.peerInfo?.tag ? (
+                  {peerDisplayTag(activeCall.peerInfo) ? (
                     <div>
                       <span
-                        className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${phoneRiskBadgeClass(activeCall.peerInfo.risk)}`}
+                        className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${phoneRiskBadgeClass(activeCall.peerInfo?.risk)}`}
                       >
-                        {activeCall.peerInfo.tag}
+                        {peerDisplayTag(activeCall.peerInfo)}
                       </span>
                     </div>
                   ) : null}
@@ -1186,13 +1193,7 @@ export default function PhonePage() {
                 ]
                   .filter(Boolean)
                   .join(" · ");
-                const geoParts = [rec.peerInfo?.region, rec.peerInfo?.carrier].filter(Boolean);
-                const geoText =
-                  geoParts.length > 0
-                    ? Array.from(new Set(geoParts)).join(" · ")
-                    : !hasNotablePeer
-                      ? rec.peerInfo?.tag || ""
-                      : "";
+                const geoText = peerLocationText(rec.peerInfo);
 
                 return (
                   <div
@@ -1436,8 +1437,10 @@ export default function PhonePage() {
                             </span>
                           ) : null}
                         </div>
-                        {detailRecord.peerInfo?.tag ? (
-                          <div className="mt-0.5 text-gray-500 dark:text-gray-400">{detailRecord.peerInfo.tag}</div>
+                        {peerLocationText(detailRecord.peerInfo) ? (
+                          <div className="mt-0.5 text-gray-500 dark:text-gray-400">
+                            {peerLocationText(detailRecord.peerInfo)}
+                          </div>
                         ) : null}
                         {detailRecord.peerInfo?.reasons?.length ? (
                           <div className="mt-0.5 text-[11px] text-gray-400">
