@@ -475,11 +475,11 @@ func (manager *Manager) setATNetwork(
 	if response, queryErr := manager.command(ctx, client, "AT+CGACT?"); queryErr == nil &&
 		parsePDPContextActive(response, atDataPDPContextID) {
 		if manager.supportsRetainedATBearer(candidate) {
-			active, count, err := checkedPDPContextState(response, atDataPDPContextID)
+			active, err := checkedPDPContextState(response, atDataPDPContextID)
 			if err != nil {
 				return NetworkResult{}, err
 			}
-			if active && count == 1 {
+			if active {
 				registered, err := manager.queryEPSRegistered(ctx, client)
 				if err != nil {
 					return NetworkResult{}, err
@@ -611,7 +611,7 @@ func (manager *Manager) ec20DisabledHostData(ctx context.Context, state *managed
 	if err != nil {
 		return "", err
 	}
-	active, count, err := checkedPDPContextState(response, atDataPDPContextID)
+	active, err := checkedPDPContextState(response, atDataPDPContextID)
 	if err != nil {
 		return "", err
 	}
@@ -619,15 +619,12 @@ func (manager *Manager) ec20DisabledHostData(ctx context.Context, state *managed
 		state.atBearerConfig = nil
 		return "Host data disabled; PDP context already inactive", nil
 	}
-	if count != 1 {
-		return "", nil
-	}
 	registered, err := manager.queryEPSRegistered(ctx, client)
 	if err != nil {
 		return "", err
 	}
 	if registered {
-		return "Host data disabled; last LTE default bearer retained", nil
+		return "Host data disabled; LTE default bearer retained", nil
 	}
 	return "", nil
 }
@@ -694,9 +691,8 @@ func (manager *Manager) retainedPDPMatches(ctx context.Context, client modem.Cli
 	return matches, nil
 }
 
-func checkedPDPContextState(response modem.Response, target int) (bool, int, error) {
+func checkedPDPContextState(response modem.Response, target int) (bool, error) {
 	seen := make(map[int]bool)
-	activeCount := 0
 	for _, line := range response.Lines {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(strings.ToUpper(line), "+CGACT:") {
@@ -704,23 +700,20 @@ func checkedPDPContextState(response modem.Response, target int) (bool, int, err
 		}
 		fields := strings.Split(strings.TrimSpace(strings.SplitN(line, ":", 2)[1]), ",")
 		if len(fields) != 2 {
-			return false, 0, errors.New("invalid PDP context state response")
+			return false, errors.New("invalid PDP context state response")
 		}
 		cid, cidErr := strconv.Atoi(strings.TrimSpace(fields[0]))
 		state, stateErr := strconv.Atoi(strings.TrimSpace(fields[1]))
 		if _, duplicate := seen[cid]; cidErr != nil || stateErr != nil || cid < 0 || (state != 0 && state != 1) || duplicate {
-			return false, 0, errors.New("invalid PDP context state response")
+			return false, errors.New("invalid PDP context state response")
 		}
 		seen[cid] = state == 1
-		if state == 1 {
-			activeCount++
-		}
 	}
 	active, found := seen[target]
 	if !found {
-		return false, 0, errors.New("missing target PDP context state")
+		return false, errors.New("missing target PDP context state")
 	}
-	return active, activeCount, nil
+	return active, nil
 }
 
 // closeATHostSessionLocked closes the AT host session while the caller holds

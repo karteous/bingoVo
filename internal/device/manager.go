@@ -986,9 +986,16 @@ func (manager *Manager) ExecuteAT(
 func (manager *Manager) SupportsCLCC(ctx context.Context, id string) (bool, error) {
 	manager.mu.RLock()
 	state := manager.devices[id]
+	hardwareKind := ""
+	if state != nil {
+		hardwareKind = state.candidate.HardwareKind
+	}
 	manager.mu.RUnlock()
 	if state == nil {
 		return true, nil
+	}
+	if hardwareKind == pcsc.HardwareKind {
+		return false, nil
 	}
 	if err := lockMutexContext(ctx, &state.opMu); err != nil {
 		return true, err

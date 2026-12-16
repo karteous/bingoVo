@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"vocat/internal/modem"
+	"vocat/internal/pcsc"
 )
 
 // newCLCCFamilyTestManager starts a manager over one candidate so the
@@ -102,5 +103,31 @@ func TestManagerSupportsCLCCHonorsCallerContext(t *testing.T) {
 	defer cancel()
 	if _, err := manager.SupportsCLCC(ctx, id); err == nil {
 		t.Fatal("SupportsCLCC returned no error while the device lock was held")
+	}
+}
+
+func TestManagerSupportsCLCCReturnsFalseForPCSCReader(t *testing.T) {
+	manager, err := NewManager(Options{
+		Discoverer: staticDiscoverer{candidates: []modem.Candidate{{
+			ID:           "reader-test",
+			HardwareKind: pcsc.HardwareKind,
+		}}},
+		CommandTimeout: time.Second,
+		LongTimeout:    time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = manager.Stop(context.Background()) })
+
+	supported, err := manager.SupportsCLCC(context.Background(), "reader-test")
+	if err != nil {
+		t.Fatalf("SupportsCLCC: %v", err)
+	}
+	if supported {
+		t.Fatal("PCSC reader SupportsCLCC = true, want false")
 	}
 }

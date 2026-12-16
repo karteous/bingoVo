@@ -82,8 +82,9 @@ func TestEC20DisableDoesNotIgnoreUncertainState(t *testing.T) {
 			{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1")},
 			{command: "AT+CEREG?", response: okResponse("+CEREG: broken")},
 		}},
-		{name: "additional active bearer error", steps: []clientStep{
+		{name: "additional active bearer without EPS registration error", steps: []clientStep{
 			{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1", "+CGACT: 2,1")},
+			{command: "AT+CEREG?", response: okResponse("+CEREG: 0,0")},
 			{command: "AT+CGACT=0,1", err: &modem.CommandError{Command: "AT+CGACT=0,1", Final: "ERROR"}},
 		}},
 		{name: "not EPS registered", steps: []clientStep{
@@ -106,6 +107,7 @@ func TestEC20DisableDoesNotIgnoreUncertainState(t *testing.T) {
 func TestEC20OwnedSessionStillSurfacesOrdinaryDeactivateFailure(t *testing.T) {
 	client := &transcriptClient{steps: []clientStep{
 		{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1", "+CGACT: 2,1")},
+		{command: "AT+CEREG?", response: okResponse("+CEREG: 0,0")},
 		{command: "AT+CGACT=0,1", err: &modem.CommandError{Command: "AT+CGACT=0,1", Final: "ERROR"}},
 	}}
 	link := &checkedDisabledATLink{}
@@ -210,6 +212,31 @@ func TestEC20DisableWithAbsentHostInterfaceFallsBackToModem(t *testing.T) {
 	manager, id := newEC20DisableTestManager(t, client, &checkedDisabledATLink{verifyErr: errATHostInterfaceAbsent})
 	if _, err := manager.SetNetwork(context.Background(), id, NetworkRequest{Backend: "at"}); err != nil {
 		t.Fatal(err)
+	}
+	client.assertDone(t)
+}
+
+func TestEC20DisableAndReenablePreservesDefaultBearerWithActiveIMS(t *testing.T) {
+	client := &transcriptClient{steps: []clientStep{
+		{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1", "+CGACT: 2,1", "+CGACT: 3,0")},
+		{command: "AT+CEREG?", response: okResponse("+CEREG: 0,1")},
+		{command: "AT+CGACT?", response: okResponse("+CGACT: 1,1", "+CGACT: 2,1", "+CGACT: 3,0")},
+		{command: "AT+CEREG?", response: okResponse("+CEREG: 0,1")},
+		{command: "AT+CGDCONT?", response: okResponse(`+CGDCONT: 1,"IP","ctnet","0.0.0.0",0,0`, `+CGDCONT: 2,"IPV4V6","ims","0.0.0.0",0,0`)},
+	}}
+	link := &checkedDisabledATLink{}
+	manager, id := newEC20DisableTestManager(t, client, link)
+	ctx := context.Background()
+	disabled, err := manager.SetNetwork(ctx, id, NetworkRequest{Backend: "at", Enabled: false})
+	if err != nil || disabled.Enabled || !strings.Contains(disabled.Detail, "retained") {
+		t.Fatalf("disable = %+v, %v; want disabled host data with retained default bearer", disabled, err)
+	}
+	enabled, err := manager.SetNetwork(ctx, id, NetworkRequest{Backend: "at", Enabled: true, APN: "ctnet"})
+	if err != nil || !enabled.Enabled {
+		t.Fatalf("enable = %+v, %v; want enabled host data reusing retained bearer", enabled, err)
+	}
+	if link.checks != 1 || len(link.startedInterfaces()) != 1 {
+		t.Fatalf("host checks=%d started=%d", link.checks, len(link.startedInterfaces()))
 	}
 	client.assertDone(t)
 }

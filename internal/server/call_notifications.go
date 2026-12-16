@@ -498,10 +498,14 @@ func (s *Server) pollCellularCalls(ctx context.Context) {
 		return
 	}
 	for _, config := range devices {
-		// Native 410 firmware has no supported cellular call interface. Its
-		// VoWiFi calls arrive through SIP; polling CLCC while SIM/IMS is starting
-		// only produces ERROR and incorrectly poisons the modem health state.
-		if store.NormalizeDeviceType(config.DeviceType) == store.DeviceTypeWiFi410 {
+		// Native 410 firmware and PC/SC USB SIM readers have no cellular AT
+		// call interface. Their VoWiFi calls arrive through SIP; polling CLCC
+		// before IMS registration only produces ERROR or ErrNoATPort and
+		// poisons the device health state.
+		normalizedType := store.NormalizeDeviceType(config.DeviceType)
+		if normalizedType == store.DeviceTypeWiFi410 ||
+			normalizedType == store.DeviceTypeUSBSIMReader ||
+			strings.EqualFold(strings.TrimSpace(config.DeviceBackend), "pcsc") {
 			continue
 		}
 		// If VoWiFi is active, incoming calls are handled directly by SIP INVITE in real time.
@@ -509,7 +513,7 @@ func (s *Server) pollCellularCalls(ctx context.Context) {
 			continue
 		}
 		entry, physicalID, present := s.physicalForConfig(config)
-		if !present {
+		if !present || entry.Candidate.HardwareKind == "pcsc" {
 			continue
 		}
 		// The capability check runs under the same budget as the query it
