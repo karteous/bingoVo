@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -65,12 +66,21 @@ type OnlineInfo struct {
 
 type onlineCall struct {
 	done       chan struct{}
+	ready      chan struct{}
+	readyOnce  sync.Once
 	mu         sync.Mutex
 	txMobile   []byte
 	txLandline []byte
 	areaRaw    []byte
 	tminiRaw   []byte
 	res        OnlineInfo
+}
+
+func newOnlineCall() *onlineCall {
+	return &onlineCall{
+		done:  make(chan struct{}),
+		ready: make(chan struct{}),
+	}
 }
 
 func (c *onlineCall) partialSnapshot() (OnlineInfo, bool) {
@@ -88,6 +98,22 @@ func (c *onlineCall) partialSnapshot() (OnlineInfo, bool) {
 	return OnlineInfo{}, false
 }
 
+func (c *onlineCall) markReadyIfTagged() {
+	if c == nil {
+		return
+	}
+	out, ok := c.partialSnapshot()
+	if !ok {
+		return
+	}
+	hasTag := out.TencentText != "" ||
+		(out.TencentCode != nil && *out.TencentCode != 0) ||
+		(out.Tmini != nil && out.Tmini.Text != "")
+	if hasTag {
+		c.readyOnce.Do(func() { close(c.ready) })
+	}
+}
+
 var (
 	onlinePolicyMu  sync.RWMutex
 	onlineEnabled   = true
@@ -98,6 +124,23 @@ var (
 
 	onlineInflightMu sync.Mutex
 	onlineInflight   = make(map[string]*onlineCall)
+
+	onlineHTTPTransport = &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   2 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   2 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
+	onlineHTTPClient = &http.Client{
+		Transport: onlineHTTPTransport,
+	}
 )
 
 // SetOnlinePolicy 设置在线众包查询开关与超时毫秒数。
@@ -253,6 +296,16 @@ func clearOnlineCacheMemory() {
 // LookupOnline 结合离线数据与腾讯/360/tmini 在线众包标记识别号码。
 // 黄页或国际号码直接返回离线结果；未命中缓存时受 ctx 超时控制并发请求。
 func LookupOnline(ctx context.Context, number string, forceRefresh bool) (Info, bool) {
+	return lookupOnlineWithMode(ctx, number, forceRefresh, false)
+}
+
+// LookupOnlineFast 在来电通知/YakPhone 推送等低延迟场景下使用：
+// 一旦任一众包源返回有效标记立即返回，不必等待慢源结束，同时后台仍会补全缓存。
+func LookupOnlineFast(ctx context.Context, number string) (Info, bool) {
+	return lookupOnlineWithMode(ctx, number, false, true)
+}
+
+func lookupOnlineWithMode(ctx context.Context, number string, forceRefresh, earlyOnTag bool) (Info, bool) {
 	raw := strings.TrimSpace(number)
 	if raw == "" {
 		return Info{}, false
@@ -287,7 +340,7 @@ func LookupOnline(ctx context.Context, number string, forceRefresh bool) (Info, 
 			ctx, cancel = context.WithTimeout(context.Background(), OnlineTimeout())
 			defer cancel()
 		}
-		if res, hasOnline := fetchOnlineDedup(ctx, key, shape, needArea360, forceRefresh); hasOnline {
+		if res, hasOnline := fetchOnlineDedup(ctx, key, shape, needArea360, forceRefresh, earlyOnTag); hasOnline {
 			onlinePtr = &res
 		}
 	}
@@ -337,18 +390,18 @@ func WarmOnlineAsync(number string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), OnlineTimeout())
 		defer cancel()
-		_, _ = fetchOnlineDedup(ctx, key, shape, needArea360, false)
+		_, _ = fetchOnlineDedup(ctx, key, shape, needArea360, false, false)
 	}()
 }
 
-func fetchOnlineDedup(ctx context.Context, key, shape string, needArea360, forceRefresh bool) (OnlineInfo, bool) {
+func fetchOnlineDedup(ctx context.Context, key, shape string, needArea360, forceRefresh, earlyOnTag bool) (OnlineInfo, bool) {
 	onlineInflightMu.Lock()
 	var call *onlineCall
 	if !forceRefresh {
 		call = onlineInflight[key]
 	}
 	if call == nil {
-		call = &onlineCall{done: make(chan struct{})}
+		call = newOnlineCall()
 		onlineInflight[key] = call
 		onlineInflightMu.Unlock()
 
@@ -372,6 +425,17 @@ func fetchOnlineDedup(ctx context.Context, key, shape string, needArea360, force
 		onlineInflightMu.Unlock()
 	}
 
+	if earlyOnTag {
+		select {
+		case <-call.done:
+			return call.res, call.res.CheckedAt > 0
+		case <-call.ready:
+			return call.partialSnapshot()
+		case <-ctx.Done():
+			return call.partialSnapshot()
+		}
+	}
+
 	select {
 	case <-call.done:
 		return call.res, call.res.CheckedAt > 0
@@ -382,12 +446,7 @@ func fetchOnlineDedup(ctx context.Context, key, shape string, needArea360, force
 
 func fetchOnline(ctx context.Context, key, shape string, needArea360 bool, call *onlineCall) OnlineInfo {
 	escaped := url.QueryEscape(key)
-	client := &http.Client{Timeout: OnlineTimeout()}
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem > 0 {
-			client.Timeout = rem
-		}
-	}
+	client := onlineHTTPClient
 
 	var (
 		wg         sync.WaitGroup
@@ -407,6 +466,7 @@ func fetchOnline(ctx context.Context, key, shape string, needArea360 bool, call 
 				call.mu.Lock()
 				call.txMobile = txMobile
 				call.mu.Unlock()
+				call.markReadyIfTagged()
 			}
 		}()
 	}
@@ -419,6 +479,7 @@ func fetchOnline(ctx context.Context, key, shape string, needArea360 bool, call 
 				call.mu.Lock()
 				call.txLandline = txLandline
 				call.mu.Unlock()
+				call.markReadyIfTagged()
 			}
 		}()
 	}
@@ -442,6 +503,7 @@ func fetchOnline(ctx context.Context, key, shape string, needArea360 bool, call 
 			call.mu.Lock()
 			call.tminiRaw = tminiRaw
 			call.mu.Unlock()
+			call.markReadyIfTagged()
 		}
 	}()
 	wg.Wait()

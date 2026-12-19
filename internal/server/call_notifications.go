@@ -86,7 +86,7 @@ func lookupCallPeerForNotify(number string) (phonebook.Info, bool) {
 	if phonebook.OnlineEnabled() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		return phonebook.LookupOnline(ctx, number, false)
+		return phonebook.LookupOnlineFast(ctx, number)
 	}
 	return phonebook.Lookup(number)
 }
@@ -98,12 +98,12 @@ func formatYakCallerDisplay(caller string) string {
 	}
 	info, ok := phonebook.Lookup(caller)
 	if phonebook.OnlineEnabled() && (!ok || info.Source != "yellowpages") {
-		wait := 1500 * time.Millisecond
+		wait := 2500 * time.Millisecond
 		if configured := phonebook.OnlineTimeout(); configured > 0 && configured < wait {
 			wait = configured
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), wait)
-		onlineInfo, onlineOK := phonebook.LookupOnline(ctx, caller, false)
+		onlineInfo, onlineOK := phonebook.LookupOnlineFast(ctx, caller)
 		cancel()
 		if onlineOK {
 			info, ok = onlineInfo, true

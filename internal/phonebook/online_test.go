@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -147,6 +148,8 @@ func TestLookupOnlineReturnsPartialResultWhenSlowSourceTimesOut(t *testing.T) {
 	var areaHits atomic.Int32
 	txDone := make(chan struct{}, 1)
 	releaseTmini := make(chan struct{})
+	var closeOnce sync.Once
+	closeRelease := func() { closeOnce.Do(func() { close(releaseTmini) }) }
 	tminiDone := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -171,6 +174,7 @@ func TestLookupOnlineReturnsPartialResultWhenSlowSourceTimesOut(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
+	defer closeRelease()
 
 	tencentBaseURL = srv.URL
 	area360BaseURL = srv.URL
@@ -197,7 +201,7 @@ func TestLookupOnlineReturnsPartialResultWhenSlowSourceTimesOut(t *testing.T) {
 		t.Fatalf("area360 hits = %d, want 0 when offline landline region exists", areaHits.Load())
 	}
 
-	close(releaseTmini)
+	closeRelease()
 	select {
 	case <-tminiDone:
 	case <-time.After(2 * time.Second):
@@ -213,4 +217,119 @@ func TestLookupOnlineReturnsPartialResultWhenSlowSourceTimesOut(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("expected completed online result to populate cache")
+}
+
+func TestLookupOnlineFastReturnsImmediatelyOnFirstTag(t *testing.T) {
+	prevTx := tencentBaseURL
+	prev360 := area360BaseURL
+	prevTmini := tminiBaseURL
+	prevDir := getDataDir()
+	defer func() {
+		tencentBaseURL = prevTx
+		area360BaseURL = prev360
+		tminiBaseURL = prevTmini
+		clearOnlineCacheMemory()
+		Init(prevDir)
+	}()
+
+	clearOnlineCacheMemory()
+	Init(t.TempDir())
+
+	releaseTmini := make(chan struct{})
+	var closeOnce sync.Once
+	closeRelease := func() { closeOnce.Do(func() { close(releaseTmini) }) }
+	tminiDone := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/core/sjg/phone_type_uncode":
+			_, _ = w.Write([]byte(`cb({"data":"骚扰电话","reCode":0})`))
+		case "/api/PhoneInfo":
+			<-releaseTmini
+			_, _ = w.Write([]byte(`{"code":0,"data":{"Text":""}}`))
+			select {
+			case tminiDone <- struct{}{}:
+			default:
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer closeRelease()
+
+	tencentBaseURL = srv.URL
+	area360BaseURL = srv.URL
+	tminiBaseURL = srv.URL
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	info, ok := LookupOnlineFast(ctx, "02131782124")
+	elapsed := time.Since(start)
+	if !ok || info.Risk != "harass" || info.Name != "骚扰电话" {
+		t.Fatalf("LookupOnlineFast = (%+v, %v), want harass/骚扰电话", info, ok)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("LookupOnlineFast took %v, expected immediate early return before slow source", elapsed)
+	}
+
+	closeRelease()
+	select {
+	case <-tminiDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background tmini request")
+	}
+}
+
+func TestLookupOnlineFastWaitsWhenFastSourceHasNoTag(t *testing.T) {
+	prevTx := tencentBaseURL
+	prev360 := area360BaseURL
+	prevTmini := tminiBaseURL
+	prevDir := getDataDir()
+	prevDat := getPhoneDat()
+	defer func() {
+		tencentBaseURL = prevTx
+		area360BaseURL = prev360
+		tminiBaseURL = prevTmini
+		stateMu.Lock()
+		activeDat = prevDat
+		stateMu.Unlock()
+		clearOnlineCacheMemory()
+		Init(prevDir)
+	}()
+
+	clearOnlineCacheMemory()
+	Init(t.TempDir())
+	rawDat := buildSyntheticPhoneDat("2502", []syntheticDatRow{
+		{prefix: 1390000, province: "北京", city: "北京", zip: "100000", areaCode: "010", cardType: 1},
+	})
+	dat, err := ParsePhoneDat(rawDat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetPhoneDat(dat)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/core/sjg/moblie_phone_type":
+			_, _ = w.Write([]byte(`cb({"data":0,"reCode":0})`))
+		case "/api/PhoneInfo":
+			time.Sleep(80 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"code":0,"data":{"Text":"顺丰快递"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tencentBaseURL = srv.URL
+	area360BaseURL = srv.URL
+	tminiBaseURL = srv.URL
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	info, ok := LookupOnlineFast(ctx, "13900001234")
+	if !ok || info.Risk != "courier" || info.Name != "顺丰快递" {
+		t.Fatalf("LookupOnlineFast = (%+v, %v), want courier/顺丰快递", info, ok)
+	}
 }
