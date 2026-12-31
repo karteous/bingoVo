@@ -38,8 +38,8 @@ export function DeviceCard({ device, onOpen }: { device: DashboardDevice; onOpen
       className="ui-card ui-card-hover group relative block w-full overflow-hidden text-left transition-all duration-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0ea5e9] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-gray-950"
     >
       <div className="absolute right-0 top-0 -mr-8 -mt-8 h-32 w-32 rounded-bl-full bg-gradient-to-br from-indigo-500/10 to-indigo-400/10 transition-transform group-hover:scale-150" />
-      <div className="relative z-10 p-6">
-        <div className="mb-6 flex items-start justify-between">
+      <div className="relative z-10 p-4 sm:p-6">
+        <div className="mb-4 flex items-start justify-between sm:mb-6">
           <div className="flex items-center gap-3">
             <img src={deviceTypeImage(device.deviceType)} alt="" className="h-10 w-10 flex-shrink-0 object-contain" />
             <div>

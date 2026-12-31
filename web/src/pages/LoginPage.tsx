@@ -78,13 +78,13 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="relative flex h-full w-full items-center justify-center overflow-hidden">
-      <div className="animate-pulse-slow absolute -left-32 -top-32 h-[520px] w-[520px] rounded-full bg-indigo-500/15 blur-[120px] dark:bg-indigo-500/20" />
-      <div className="animate-pulse-slow absolute -bottom-32 -right-32 h-[520px] w-[520px] rounded-full bg-indigo-500/12 blur-[120px] [animation-delay:2s] dark:bg-indigo-500/16" />
+    <div className="flex w-full items-center justify-center">
+      <div className="pointer-events-none fixed -left-32 -top-32 h-[520px] w-[520px] rounded-full bg-indigo-500/15 blur-[120px] animate-pulse-slow dark:bg-indigo-500/20" />
+      <div className="pointer-events-none fixed -bottom-32 -right-32 h-[520px] w-[520px] rounded-full bg-indigo-500/12 blur-[120px] animate-pulse-slow [animation-delay:2s] dark:bg-indigo-500/16" />
       <div className="relative w-full max-w-md p-1">
-        <div className="group relative overflow-hidden rounded-2xl border border-gray-100 bg-white/70 p-8 shadow-2xl backdrop-blur-xl dark:border-white/10 dark:bg-[#141418]/70">
+        <div className="group relative overflow-hidden rounded-2xl border border-gray-100 bg-white/70 p-6 shadow-2xl backdrop-blur-xl dark:border-white/10 dark:bg-[#141418]/70 sm:p-8">
           <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-indigo-500/8 to-transparent opacity-0 transition-opacity duration-500 group-hover:opacity-100" />
-          <div className="relative z-10 mb-10 text-center">
+          <div className="relative z-10 mb-7 text-center sm:mb-10">
             <div className="mx-auto mb-6 flex h-20 w-20 items-center justify-center rounded-2xl bg-white shadow-lg shadow-indigo-500/20 ring-1 ring-black/5 transition-transform duration-300 group-hover:scale-105 dark:bg-white/10 dark:ring-white/10">
               <BrandLogo className="h-14 w-14" />
             </div>

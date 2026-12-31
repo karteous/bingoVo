@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type UIEvent } from "react";
 import { useSearchParams } from "react-router-dom";
-import { ArrowDownloadRegular, ArrowSyncRegular, ComposeRegular, DeleteRegular } from "@fluentui/react-icons";
+import { ArrowDownloadRegular, ArrowSyncRegular, ComposeRegular, DeleteRegular, FilterRegular } from "@fluentui/react-icons";
+import { Popover } from "@heroui/react";
 import { SmsExportModal } from "../components/sms/SmsExportModal";
+import { categoryStyle } from "../lib/smsCategories";
 import { ApiError, api, apiMessage } from "../api";
 import { Button, ErrorState, Modal, Select, Spinner, confirmDialog, message } from "../components/ui";
+import { copyText } from "../components/settings/controls";
 import { usePolling } from "../lib/usePolling";
 import { cx } from "../lib/utils";
 import type { ClassifierSettings, ClassifyLogItem, DeviceListItem, SMSMessage } from "../types";
@@ -54,6 +57,7 @@ interface LoadError {
 interface DeviceFilterOption {
   id: string;
   label: string;
+  phone?: string;
   healthy: boolean;
 }
 
@@ -150,6 +154,14 @@ export default function SmsPage() {
   const showContactColumn = isDesktop || (!selectedKey && !newSmsOpen);
   const showDetailColumn = isDesktop || !!selectedKey || newSmsOpen;
 
+  useEffect(() => {
+    const active = isMobile && (!!selectedKey || newSmsOpen);
+    window.dispatchEvent(new CustomEvent("vocat:sms-fullscreen", { detail: active }));
+    return () => {
+      window.dispatchEvent(new CustomEvent("vocat:sms-fullscreen", { detail: false }));
+    };
+  }, [isMobile, selectedKey, newSmsOpen]);
+
   // Setter helpers keep state and its mirror ref in sync immediately.
   const setDevice = (d: string) => { deviceRef.current = d; setSelectedDevice(d); };
   const setSubscription = (s: string) => { subscriptionRef.current = s; setSelectedSubscription(s); };
@@ -214,13 +226,40 @@ export default function SmsPage() {
       ...devices.map((d) => ({
         id: d.id,
         label: d.name || d.id,
+        phone: d.modem?.phoneNumber || d.vowifiRuntime?.localPhone || (d.modem?.iccid ? iccidPhoneLookup.get(d.modem.iccid) : "") || "",
         healthy: !!d.running && (d.controlOnline ?? d.healthy) === true,
       })),
     ],
-    [devices],
+    [devices, iccidPhoneLookup, t],
   );
-  const deviceSelectOptions = useMemo(() => deviceFilters.map((o) => ({ value: o.id, label: o.label })), [deviceFilters]);
-  const composeDeviceOptions = useMemo(() => devices.map((d) => ({ value: d.id, label: d.name || d.id })), [devices]);
+  const deviceSelectOptions = useMemo(
+    () =>
+      deviceFilters.map((o) => ({
+        value: o.id,
+        label: o.id === "all" ? (
+          o.label
+        ) : (
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className={cx("size-1.5 shrink-0 rounded-full", o.healthy ? "bg-success" : "bg-default-400")} />
+            <span className="truncate font-medium">{o.label}</span>
+            {o.phone ? <span className="shrink-0 text-xs text-muted tabular-nums">{o.phone}</span> : null}
+          </span>
+        ),
+      })),
+    [deviceFilters],
+  );
+  const composeDeviceOptions = useMemo(
+    () =>
+      devices.map((d) => {
+        const name = d.name || d.id;
+        const phone = d.modem?.phoneNumber || d.vowifiRuntime?.localPhone || (d.modem?.iccid ? iccidPhoneLookup.get(d.modem.iccid) : "") || "";
+        return {
+          value: d.id,
+          label: phone ? `${name} · ${phone}` : name,
+        };
+      }),
+    [devices, iccidPhoneLookup],
+  );
 
   const isUnread = (t: SmsThread) => t.unread;
 
@@ -268,12 +307,7 @@ export default function SmsPage() {
   }, []);
 
   const handleCopyCode = useCallback(async (code: string) => {
-    try {
-      await navigator.clipboard.writeText(code);
-      message.success(`已复制验证码：${code}`);
-    } catch {
-      message.warning(`验证码：${code}`);
-    }
+    await copyText(code, `已复制验证码：${code}`);
   }, []);
 
   const scrollToBottomNow = useCallback(() => {
@@ -755,59 +789,174 @@ export default function SmsPage() {
 
   useEffect(() => () => clearLongPress(), [clearLongPress]);
 
+  const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
+  const activeFilterCount = (selectedCategory !== "all" ? 1 : 0) + (selectedSubscription !== "all" ? 1 : 0);
+  const mobileFilterNode = isMobile && (categoryOptions.length > 1 || showSubscriptionBar) ? (
+    <Popover isOpen={mobileFilterOpen} onOpenChange={setMobileFilterOpen}>
+      <Popover.Trigger
+        aria-label={t("筛选")}
+        className={cx(
+          "relative inline-flex h-9 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full transition active:scale-95",
+          activeFilterCount > 0
+            ? "bg-accent/14 px-2.5 text-xs font-medium text-accent dark:bg-accent/22"
+            : "w-9 text-muted hover:bg-default/40 hover:text-foreground",
+        )}
+      >
+        <FilterRegular className="h-[17px] w-[17px]" />
+        {activeFilterCount > 0 ? (
+          <span className="max-w-[58px] truncate">
+            {selectedCategory !== "all"
+              ? (categoryOptions.find((o) => o.id === selectedCategory)?.label || selectedCategory)
+              : activeFilterCount}
+          </span>
+        ) : null}
+      </Popover.Trigger>
+      <Popover.Content placement="bottom end" className="z-[3100] w-[min(320px,calc(100vw-1.5rem))] rounded-2xl p-0 shadow-xl">
+        <Popover.Dialog className="space-y-3.5 p-3.5 outline-none">
+          <div className="flex items-center justify-between">
+            <Popover.Heading className="text-sm font-semibold text-foreground">
+              {t("筛选")}
+            </Popover.Heading>
+            {activeFilterCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedCategory("all");
+                  selectSubscription("all");
+                }}
+                className="cursor-pointer text-xs font-medium text-accent hover:opacity-75"
+              >
+                {t("重置")}
+              </button>
+            ) : null}
+          </div>
+          {categoryOptions.length > 1 ? (
+            <div className="space-y-2">
+              <div className="text-[11px] font-medium text-muted">{t("分类")}</div>
+              <div className="flex flex-wrap gap-1.5">
+                {categoryOptions.map((opt) => {
+                  const active = selectedCategory === opt.id;
+                  const style = opt.id !== "all" && opt.id !== "unclassified" ? categoryStyle(opt.id) : null;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSelectedCategory(active && opt.id !== "all" ? "all" : opt.id)}
+                      className={cx(
+                        "inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition",
+                        active
+                          ? "bg-accent/14 text-accent dark:bg-accent/22"
+                          : "bg-surface-secondary text-foreground/80 hover:bg-default/40",
+                      )}
+                    >
+                      {style ? <span className={cx("size-1.5 shrink-0 rounded-full", style.dot)} /> : null}
+                      <span>{opt.label}</span>
+                      <span className="font-mono text-[10px] tabular-nums opacity-60">{opt.count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+          {showSubscriptionBar ? (
+            <div className="space-y-2 border-t border-default/40 pt-3">
+              <div className="text-[11px] font-medium text-muted">{t("号码")}</div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => selectSubscription("all")}
+                  className={cx(
+                    "inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition",
+                    selectedSubscription === "all"
+                      ? "bg-accent/14 text-accent dark:bg-accent/22"
+                      : "bg-surface-secondary text-foreground/80 hover:bg-default/40",
+                  )}
+                >
+                  <span>{t("全部")}</span>
+                  <span className="font-mono text-[10px] tabular-nums opacity-60">{contacts.length}</span>
+                </button>
+                {subscriptionOptions.map((opt) => {
+                  const active = selectedSubscription === opt.id;
+                  const accent = SUBSCRIPTION_ACCENTS[opt.accentIndex] ?? SUBSCRIPTION_ACCENTS[0];
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => selectSubscription(active ? "all" : opt.id)}
+                      className={cx(
+                        "inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition",
+                        active
+                          ? "bg-accent/14 text-accent dark:bg-accent/22"
+                          : "bg-surface-secondary text-foreground/80 hover:bg-default/40",
+                      )}
+                    >
+                      <span className={cx("size-1.5 shrink-0 rounded-full", opt.known ? accent.dot : "bg-gray-400")} />
+                      <span className="truncate font-mono">{opt.label}</span>
+                      <span className="font-mono text-[10px] tabular-nums opacity-60">{opt.threadCount}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </Popover.Dialog>
+      </Popover.Content>
+    </Popover>
+  ) : null;
+
   return (
     <div
       ref={pageRef}
       className="sms-page flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       {!(isMobile && (selectedKey || newSmsOpen)) ? (
-        <div className="mb-3 flex shrink-0 items-center justify-between gap-3 pt-1">
+        <div className="mb-2 flex shrink-0 items-center justify-between gap-2.5 pt-0.5 sm:mb-3 sm:pt-1">
           {isMobile ? (
-            <div className="min-w-0 max-w-[175px]">
+            <div className="min-w-0 max-w-[calc(100vw-8.5rem)]">
               <Select
                 value={selectedDevice}
                 onChange={(id) => void selectDevice(id)}
                 options={deviceSelectOptions}
                 placeholder={t("选择设备")}
-                className="!w-auto [&>button]:h-8 [&>button]:w-auto [&>button]:max-w-full [&>button]:rounded-lg [&>button]:border-gray-200/80 [&>button]:bg-white/80 [&>button]:px-3 [&>button]:text-xs dark:[&>button]:border-white/10 dark:[&>button]:bg-white/5 dark:[&>button]:hover:bg-white/10"
+                className="!w-auto [&>button]:h-9 [&>button]:min-h-9 [&>button]:w-auto [&>button]:max-w-full [&>button]:rounded-full [&>button]:border-default/50 [&>button]:bg-surface [&>button]:ps-3.5 [&>button]:pe-8 [&>button]:text-xs [&>button]:shadow-xs"
               />
             </div>
           ) : (
-            <h1 className="text-xl font-bold tracking-tight text-gray-900 dark:text-white">{t("信息")}</h1>
+            <h1 className="text-xl font-bold tracking-tight text-foreground">{t("信息")}</h1>
           )}
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => setExportOpen(true)}
+              title={t("导出短信")}
+              aria-label={t("导出短信")}
+              className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition hover:bg-default/40 hover:text-foreground active:scale-95 sm:size-8 sm:border sm:border-default/60 sm:bg-surface"
+            >
+              <ArrowDownloadRegular className="h-[18px] w-[18px] sm:text-base" />
+            </button>
+            {mobileFilterNode}
             <button
               type="button"
               disabled={contactsLoading}
               onClick={refreshAll}
               title={t("刷新")}
               aria-label={t("刷新")}
-              className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-gray-200/80 bg-white/80 text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 active:scale-95 disabled:opacity-50 dark:border-white/10 dark:bg-white/5 dark:text-gray-300 dark:hover:bg-white/10 dark:hover:text-white"
+              className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition hover:bg-default/40 hover:text-foreground active:scale-95 disabled:opacity-50 sm:size-8 sm:border sm:border-default/60 sm:bg-surface"
             >
-              <ArrowSyncRegular className={cx("text-base transition-transform duration-500", contactsLoading && "animate-spin")} />
+              <ArrowSyncRegular className={cx("h-[18px] w-[18px] transition-transform duration-500 sm:text-base", contactsLoading && "animate-spin")} />
             </button>
-            <button
-              type="button"
-              onClick={() => setExportOpen(true)}
-              title={t("导出短信")}
-              aria-label={t("导出短信")}
-              className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-gray-200/80 bg-white/80 text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 active:scale-95 dark:border-white/10 dark:bg-white/5 dark:text-gray-300 dark:hover:bg-white/10 dark:hover:text-white"
-            >
-              <ArrowDownloadRegular className="text-base" />
-            </button>
-            <button
-              type="button"
-              onClick={openNewSms}
-              title={t("新建短信")}
-              aria-label={t("新建短信")}
-              className={cx(
-                "inline-flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-[#0ea5e9] text-xs font-medium text-white shadow-xs transition hover:bg-[#38bdf8] active:scale-95",
-                isMobile ? "w-8 px-0" : "px-3",
-              )}
-            >
-              <ComposeRegular className="text-base" />
-              {!isMobile ? <span>{t("新建短信")}</span> : null}
-            </button>
+            {!isMobile ? (
+              <button
+                type="button"
+                onClick={openNewSms}
+                title={t("新建短信")}
+                aria-label={t("新建短信")}
+                className="inline-flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-accent px-3.5 text-xs font-medium text-accent-foreground shadow-sm transition hover:brightness-105 active:scale-95"
+              >
+                <ComposeRegular className="text-base" />
+                <span>{t("新建短信")}</span>
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -833,7 +982,7 @@ export default function SmsPage() {
           onRetry={refreshAll}
         />
       ) : null}
-      <div className="relative min-h-0 flex-1 overflow-hidden ui-card">
+      <div className={cx("relative min-h-0 flex-1 overflow-hidden", isDesktop && "ui-card")}>
         {contactsLoading && contacts.length === 0 ? (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-white/50 backdrop-blur-sm dark:bg-black/20">
             <Spinner className="h-7 w-7 text-[#0ea5e9]" />
@@ -868,9 +1017,11 @@ export default function SmsPage() {
                       >
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-[13px] font-medium">{d.label}</div>
-                          <div className="truncate text-[11px] text-gray-400 dark:text-gray-500">
-                            {d.id === "all" ? t("汇总全部设备检测记录") : d.id}
-                          </div>
+                          {d.id !== "all" ? (
+                            <div className="truncate text-[11px] text-gray-400 dark:text-gray-500">
+                              {d.id}
+                            </div>
+                          ) : null}
                         </div>
                         {d.id !== "all" ? (
                           <span
@@ -973,6 +1124,7 @@ export default function SmsPage() {
               onRowPointerDown={onThreadPointerDown}
               onRowPointerMove={moveLongPress}
               onRowPointerEnd={clearLongPress}
+              onNewSms={openNewSms}
             />
           ) : null}
           {showDetailColumn ? (

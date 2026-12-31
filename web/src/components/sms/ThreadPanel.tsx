@@ -1,5 +1,6 @@
 import type { KeyboardEvent, PointerEvent, RefObject, UIEvent } from "react";
-import { ArrowUpRegular, ChevronLeftRegular, CopyRegular, DeleteRegular, DismissRegular, InfoRegular, PersonRegular } from "@fluentui/react-icons";
+import { ArrowUpRegular, CheckmarkRegular, ChevronDownRegular, ChevronLeftRegular, CopyRegular, DeleteRegular, DismissRegular, InfoRegular, PersonRegular } from "@fluentui/react-icons";
+import { Dropdown, Label } from "@heroui/react";
 import { Button, EmptyState, Select, Spinner, type SelectOption } from "../ui";
 import { cx } from "../../lib/utils";
 import { PeerAvatar } from "../PeerAvatar";
@@ -64,6 +65,35 @@ function peerAvatarText(peer: string): string {
   if (digits.length >= 2) return digits.slice(-2);
   const first = Array.from(trimmed)[0];
   return first ? first.toUpperCase() : "";
+}
+
+function renderBodyWithCopyableCode(
+  body: string,
+  code: string | undefined,
+  outbound: boolean,
+  onCopyCode?: (code: string) => void,
+) {
+  if (outbound || !body || !code || !onCopyCode) return body;
+  const idx = body.indexOf(code);
+  if (idx === -1) return body;
+  return (
+    <>
+      {body.slice(0, idx)}
+      <button
+        type="button"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          onCopyCode(code);
+        }}
+        title="点击复制验证码"
+        className="inline cursor-pointer font-semibold text-accent underline decoration-accent/65 underline-offset-2 transition hover:opacity-75 active:opacity-50"
+      >
+        {code}
+      </button>
+      {body.slice(idx + code.length)}
+    </>
+  );
 }
 
 function DeleteMsgButton({
@@ -170,28 +200,28 @@ export function ThreadPanel(props: ThreadPanelProps) {
       {/* Thread Header aligned to h-14 on desktop */}
       <div
         className={cx(
-          "flex shrink-0 items-center justify-between gap-3 border-b border-gray-200/70 px-4 dark:border-white/10",
-          isDesktop ? "h-14" : "min-h-14 py-2",
+          "flex shrink-0 items-center justify-between gap-2 border-b border-default/40",
+          isDesktop ? "h-14 px-4" : "min-h-12 px-0 pb-2 pt-0.5",
         )}
       >
         {composingNew ? (
           <>
-            <div className="min-w-0 max-w-[165px]">
+            <div className="min-w-0 max-w-[56vw]">
               <Select
                 value={composeDeviceId}
                 onChange={(id) => onComposeDeviceChange?.(id)}
                 options={composeDeviceOptions}
                 placeholder={t("选择设备")}
-                className="!w-auto [&>button]:h-8 [&>button]:w-auto [&>button]:max-w-full [&>button]:rounded-lg [&>button]:border-gray-200/80 [&>button]:bg-gray-50/70 [&>button]:px-3 [&>button]:text-xs dark:[&>button]:border-white/10 dark:[&>button]:bg-white/5 dark:[&>button]:hover:bg-white/10"
+                className="!w-auto [&>button]:h-8 [&>button]:min-h-8 [&>button]:w-auto [&>button]:max-w-full [&>button]:rounded-full [&>button]:border-default/50 [&>button]:bg-surface [&>button]:ps-3 [&>button]:pe-8 [&>button]:text-xs [&>button]:shadow-xs"
               />
             </div>
-            <div className="truncate text-sm font-semibold text-gray-900 dark:text-white">{t("新信息")}</div>
+            <div className="truncate text-sm font-semibold text-foreground">{t("新信息")}</div>
             <button
               type="button"
               onClick={onCancelCompose}
               title={t("关闭")}
               aria-label={t("关闭")}
-              className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-gray-200/80 bg-white/80 text-gray-600 transition hover:bg-gray-100 active:scale-95 dark:border-white/10 dark:bg-white/5 dark:text-gray-300 dark:hover:bg-white/10"
+              className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition hover:bg-default/40 hover:text-foreground active:scale-95"
             >
               <DismissRegular className="text-base" />
             </button>
@@ -206,41 +236,37 @@ export function ThreadPanel(props: ThreadPanelProps) {
               <ChevronLeftRegular className="text-xl" />
               <span>{t("返回")}</span>
             </button>
-            <div className="flex min-w-0 flex-1 flex-col items-center text-center">
+            <div className="flex min-w-0 flex-1 items-center justify-center gap-2">
               <PeerAvatar
                 avatarUrl={activeThread.peerInfo?.avatarUrl}
                 alt={activeThread.peerInfo?.name || activeThread.peer}
                 sizeClass="size-8"
-                fallbackClassName="bg-gradient-to-b from-gray-300 to-gray-400 text-xs font-semibold text-white dark:from-white/20 dark:to-white/10"
+                fallbackClassName="bg-gradient-to-b from-slate-300 to-slate-400 text-xs font-semibold text-white dark:from-white/20 dark:to-white/10"
                 fallback={avatarText || <PersonRegular className="text-sm" />}
               />
-              <div className="mt-1 flex max-w-full items-center justify-center gap-1.5">
-                <span className="truncate text-[13px] font-semibold text-gray-900 dark:text-white">
-                  {activeThread.peer}
-                </span>
-                {activePeerTag ? (
-                  <span
-                    className={cx(
-                      "max-w-[140px] shrink-0 truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium",
-                      phoneRiskBadgeClass(activeThread.peerInfo?.risk),
-                    )}
-                    title={activeThread.peerInfo?.verdict || activeThread.peerInfo?.tag || activePeerTag}
-                  >
-                    {activePeerTag}
+              <div className="min-w-0 text-left">
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-sm font-semibold leading-tight text-foreground">
+                    {activeThread.peer}
                   </span>
-                ) : null}
-              </div>
-              <div className="max-w-full truncate text-[10px] text-gray-400">
-                {combinedLineLabel || fallbackSubtitle}
+                  {activePeerTag ? (
+                    <span
+                      className={cx(
+                        "max-w-[100px] shrink-0 truncate rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                        phoneRiskBadgeClass(activeThread.peerInfo?.risk),
+                      )}
+                      title={activeThread.peerInfo?.verdict || activeThread.peerInfo?.tag || activePeerTag}
+                    >
+                      {activePeerTag}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="truncate text-[10px] leading-tight text-muted">
+                  {combinedLineLabel || fallbackSubtitle}
+                </div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onScrollToBottom}
-              className="shrink-0 cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-[#0ea5e9] transition active:opacity-60"
-            >
-              {t("最新")}
-            </button>
+            <div className="w-12 shrink-0" aria-hidden="true" />
           </>
         ) : (
           <>
@@ -304,15 +330,6 @@ export function ThreadPanel(props: ThreadPanelProps) {
                 )}
               </div>
             </div>
-            {activeThread ? (
-              <button
-                type="button"
-                onClick={onScrollToBottom}
-                className="shrink-0 cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium text-[#0ea5e9] transition hover:bg-sky-500/10 active:opacity-70"
-              >
-                {t("最新")}
-              </button>
-            ) : null}
           </>
         )}
       </div>
@@ -334,9 +351,7 @@ export function ThreadPanel(props: ThreadPanelProps) {
 
       {/* Messages Body */}
       {composingNew ? (
-        <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-gray-400 dark:text-gray-500">
-          {t("输入收件人号码并在下方发送短信")}
-        </div>
+        <div className="flex-1" />
       ) : activeThread ? (
         <div ref={detailRef} onScroll={onDetailScroll} className="sms-detail-scroll min-h-0 flex-1 overflow-y-auto">
           <div className="flex flex-col gap-4 px-4 py-4 sm:px-5">
@@ -350,8 +365,8 @@ export function ThreadPanel(props: ThreadPanelProps) {
 
             {groups.map((g) => (
               <div key={g.date} className="flex flex-col gap-2.5">
-                <div className="flex justify-center py-1">
-                  <span className="rounded-full bg-gray-100/90 px-2.5 py-0.5 text-[11px] font-medium text-gray-500 dark:bg-white/[0.06] dark:text-gray-400">
+                <div className="flex justify-center py-0.5">
+                  <span className="text-[11px] font-medium text-muted">
                     {g.date}
                   </span>
                 </div>
@@ -372,10 +387,10 @@ export function ThreadPanel(props: ThreadPanelProps) {
                           <div
                             className={cx(
                               // pre-wrap keeps the line breaks senders type; normal white-space would fold them into spaces.
-                              "whitespace-pre-wrap break-words px-3.5 py-2.5 text-[14px] leading-[1.5] shadow-xs",
+                              "whitespace-pre-wrap break-words px-3.5 py-2 text-[15px] leading-[1.45] sm:text-[14px]",
                               outbound
-                                ? "rounded-2xl rounded-br-sm bg-[#0ea5e9] text-white"
-                                : "rounded-2xl rounded-bl-sm bg-gray-100 text-gray-900 dark:bg-white/[0.08] dark:text-gray-100",
+                                ? "rounded-[20px] rounded-br-[6px] bg-accent text-accent-foreground"
+                                : "rounded-[20px] rounded-bl-[6px] bg-surface-secondary text-foreground dark:bg-white/[0.1]",
                             )}
                           >
                             {m.decodeError ? (
@@ -389,7 +404,9 @@ export function ThreadPanel(props: ThreadPanelProps) {
                                 {t("短信解析失败")}：{m.decodeError}
                               </div>
                             ) : null}
-                            {messageBody(m) || (
+                            {messageBody(m) ? (
+                              renderBodyWithCopyableCode(messageBody(m), m.verificationCode, outbound, onCopyCode)
+                            ) : (
                               <span className={outbound ? "text-white/70" : "text-gray-400"}>{t("短信正文为空")}</span>
                             )}
                           </div>
@@ -409,10 +426,10 @@ export function ThreadPanel(props: ThreadPanelProps) {
                             outbound ? "justify-end" : "justify-start",
                           )}
                         >
-                          {!outbound && m.sender ? (
+                          {!outbound && m.sender && m.sender !== activeThread.peer ? (
                             <span className="font-medium text-gray-500 dark:text-gray-400">{m.sender}</span>
                           ) : null}
-                          {hasDevice ? (
+                          {isDesktop && hasDevice ? (
                             <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500 dark:bg-white/[0.06] dark:text-gray-400">
                               {m.deviceName}
                             </span>
@@ -422,56 +439,83 @@ export function ThreadPanel(props: ThreadPanelProps) {
                           </span>
                           {!outbound ? (
                             <>
-                              {m.verificationCode && onCopyCode ? (
+                              {m.verificationCode && onCopyCode && !messageBody(m).includes(m.verificationCode) ? (
                                 <button
                                   type="button"
-                                  onClick={() => onCopyCode(m.verificationCode!)}
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-700 transition hover:bg-cyan-500/20 dark:text-cyan-300"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onCopyCode(m.verificationCode!);
+                                  }}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-accent/12 px-2 py-0.5 text-[10px] font-semibold text-accent transition hover:bg-accent/20 active:scale-95"
                                 >
                                   <CopyRegular className="text-[11px]" />
                                   <span>{m.verificationCode}</span>
                                 </button>
                               ) : null}
                               {onChangeCategory && categories.length > 0 ? (
-                                <select
-                                  value={m.category || ""}
-                                  aria-label={t("修改分类")}
-                                  onChange={(e) => {
-                                    if (e.target.value) onChangeCategory(m, e.target.value);
-                                  }}
-                                  className={cx(
-                                    "cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] font-medium outline-none transition",
-                                    categoryStyle(m.category || "").chip,
-                                  )}
-                                >
-                                  <option value="" disabled>
-                                    {t("待分类")}
-                                  </option>
-                                  {categories.map((cat) => (
-                                    <option key={cat} value={cat}>
-                                      {cat}
-                                    </option>
-                                  ))}
-                                </select>
+                                <Dropdown>
+                                  <Dropdown.Trigger
+                                    aria-label={t("修改分类")}
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className={cx(
+                                      "inline-flex cursor-pointer items-center gap-1 rounded-full border-0 px-2 py-0.5 text-[10px] font-medium leading-tight outline-none transition hover:brightness-95 active:scale-95",
+                                      categoryStyle(m.category || "").chip,
+                                    )}
+                                  >
+                                    <span className={cx("size-1.5 shrink-0 rounded-full", categoryStyle(m.category || "").dot)} />
+                                    <span>{m.category || t("待分类")}</span>
+                                    <ChevronDownRegular className="size-2.5 shrink-0 opacity-65" />
+                                  </Dropdown.Trigger>
+                                  <Dropdown.Popover placement="bottom start" className="z-[3100] min-w-[144px]">
+                                    <Dropdown.Menu
+                                      aria-label={t("选择分类")}
+                                      onAction={(key) => {
+                                        const cat = String(key);
+                                        if (cat && cat !== m.category) onChangeCategory(m, cat);
+                                      }}
+                                    >
+                                      {categories.map((cat) => {
+                                        const catStyle = categoryStyle(cat);
+                                        const active = m.category === cat;
+                                        return (
+                                          <Dropdown.Item key={cat} id={cat} textValue={cat}>
+                                            <span className={cx("size-2 shrink-0 rounded-full", catStyle.dot)} />
+                                            <Label className={cx("flex-1 text-xs", active && "font-semibold text-accent")}>
+                                              {cat}
+                                            </Label>
+                                            {active ? <CheckmarkRegular className="size-3.5 shrink-0 text-accent" /> : null}
+                                          </Dropdown.Item>
+                                        );
+                                      })}
+                                    </Dropdown.Menu>
+                                  </Dropdown.Popover>
+                                </Dropdown>
                               ) : m.category ? (
                                 <span
                                   className={cx(
-                                    "rounded-md border px-1.5 py-0.5 text-[10px] font-medium",
+                                    "inline-flex items-center gap-1 rounded-full border-0 px-2 py-0.5 text-[10px] font-medium",
                                     categoryStyle(m.category).chip,
                                   )}
                                 >
-                                  {m.category}
+                                  <span className={cx("size-1.5 shrink-0 rounded-full", categoryStyle(m.category).dot)} />
+                                  <span>{m.category}</span>
                                 </span>
                               ) : null}
                               {onInspectClassification ? (
                                 <button
                                   type="button"
-                                  onClick={() => onInspectClassification(m)}
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onInspectClassification(m);
+                                  }}
                                   title={t("分类依据")}
-                                  className="inline-flex cursor-pointer items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] text-gray-400 transition hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-white/10 dark:hover:text-gray-200"
+                                  aria-label={t("分类依据")}
+                                  className="inline-flex cursor-pointer items-center justify-center rounded-full p-1 text-muted transition hover:bg-default/35 hover:text-foreground"
                                 >
-                                  <InfoRegular className="text-[11px]" />
-                                  <span>{t("依据")}</span>
+                                  <InfoRegular className="h-3.5 w-3.5" />
                                 </button>
                               ) : null}
                             </>
@@ -505,48 +549,51 @@ export function ThreadPanel(props: ThreadPanelProps) {
         </div>
       ) : (
         <div className="flex flex-1 items-center justify-center p-6">
-          <EmptyState title={t("请选择一个会话")} subtitle={t("从左侧联系人列表进入短信明细")} />
+          <EmptyState title={t("请选择一个会话")} />
         </div>
       )}
 
-      {/* shadcn Card-in-Card Composer */}
+      {/* iMessage 圆角胶囊输入栏 */}
       {showComposer ? (
-        <div className="shrink-0 border-t border-gray-200/70 p-3 dark:border-white/10">
-          <div className="rounded-xl border border-gray-200/90 bg-gray-50/60 p-2.5 transition focus-within:border-[#0ea5e9]/60 focus-within:bg-white focus-within:ring-2 focus-within:ring-[#0ea5e9]/15 dark:border-white/10 dark:bg-white/[0.04] dark:focus-within:border-[#38bdf8]/60 dark:focus-within:bg-white/[0.06]">
+        <div className={cx("shrink-0", isDesktop ? "border-t border-default/40 p-3" : "pt-2 pb-0.5")}>
+          <div className="flex w-full min-w-0 items-end gap-2 overflow-hidden rounded-[24px] bg-surface-secondary/90 py-1.5 pl-4 pr-1.5 transition focus-within:bg-surface focus-within:ring-2 focus-within:ring-inset focus-within:ring-accent/35 dark:bg-white/[0.08] dark:focus-within:bg-white/[0.12]">
             <textarea
               ref={composerRef}
               value={composer}
               onChange={(e) => onComposerChange(e.target.value)}
               onKeyDown={onComposerKeyDown}
+              onFocus={() => {
+                window.setTimeout(() => onScrollToBottom(), 180);
+              }}
               placeholder={t("短信")}
               rows={1}
-              className="max-h-36 min-h-[32px] w-full resize-none bg-transparent text-sm leading-relaxed text-gray-900 outline-none placeholder:text-gray-400 [field-sizing:content] dark:text-white dark:placeholder:text-gray-500"
+              className="max-h-32 min-h-[28px] min-w-0 flex-1 resize-none bg-transparent py-1 text-[16px] leading-snug text-foreground outline-none placeholder:text-muted/70 [field-sizing:content] sm:text-sm"
             />
-            <div className="mt-2 flex items-center justify-between gap-2 border-t border-gray-200/60 pt-2 dark:border-white/[0.06]">
-              <span className="text-[11px] tabular-nums text-gray-400 dark:text-gray-500">
-                {tf("{encoding} · 预计 {parts} 段 · {length} 字", {
-                  encoding: composerInfo.encoding,
-                  parts: composerInfo.parts,
-                  length: composerLength,
-                })}
-              </span>
-              <button
-                type="button"
-                disabled={!canSend}
-                onClick={onSend}
-                title={t("发送")}
-                aria-label={t("发送")}
-                className={cx(
-                  "flex size-8 shrink-0 items-center justify-center rounded-lg transition active:scale-95",
-                  canSend
-                    ? "cursor-pointer bg-[#0ea5e9] text-white shadow-xs hover:bg-[#38bdf8]"
-                    : "cursor-not-allowed bg-gray-200 text-gray-400 dark:bg-white/10 dark:text-gray-500",
-                )}
-              >
-                {sending ? <Spinner className="size-4 text-current" /> : <ArrowUpRegular className="text-base" />}
-              </button>
-            </div>
+            <button
+              type="button"
+              disabled={!canSend}
+              onClick={onSend}
+              title={t("发送")}
+              aria-label={t("发送")}
+              className={cx(
+                "flex size-8 shrink-0 items-center justify-center rounded-full transition active:scale-95",
+                canSend
+                  ? "cursor-pointer bg-accent text-accent-foreground hover:brightness-105"
+                  : "cursor-not-allowed bg-default/50 text-muted/60",
+              )}
+            >
+              {sending ? <Spinner className="size-4 text-current" /> : <ArrowUpRegular className="h-4 w-4" />}
+            </button>
           </div>
+          {composerLength > 0 ? (
+            <div className="mt-1 px-3 text-right text-[10px] tabular-nums text-muted">
+              {tf("{encoding} · 预计 {parts} 段 · {length} 字", {
+                encoding: composerInfo.encoding,
+                parts: composerInfo.parts,
+                length: composerLength,
+              })}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>

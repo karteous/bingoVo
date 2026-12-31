@@ -70,7 +70,12 @@ export async function copyText(value: unknown, tip?: string): Promise<boolean> {
     const el = document.createElement("textarea");
     el.value = text;
     el.setAttribute("readonly", "true");
-    el.className = "fixed left-0 top-0 h-px w-px opacity-0 pointer-events-none";
+    el.setAttribute("aria-hidden", "true");
+    el.style.position = "fixed";
+    el.style.left = "-9999px";
+    el.style.top = "0";
+    el.style.fontSize = "16px";
+    el.style.opacity = "0";
     document.body.appendChild(el);
     el.focus();
     el.select();

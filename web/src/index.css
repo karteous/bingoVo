@@ -1,3 +1,47 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+@import "@heroui/styles";
+
+@source "../node_modules/@heroui";
+
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Space Grotesk", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --color-brand: #0ea5e9;
+  --color-brand-dark: #0284c7;
+
+  /* vocat 品牌色为浅蓝：保留既有 indigo-* 类名映射到 sky 色阶 */
+  --color-indigo-50: #f0f9ff;
+  --color-indigo-100: #e0f2fe;
+  --color-indigo-200: #bae6fd;
+  --color-indigo-300: #7dd3fc;
+  --color-indigo-400: #38bdf8;
+  --color-indigo-500: #0ea5e9;
+  --color-indigo-600: #0284c7;
+  --color-indigo-700: #0369a1;
+  --color-indigo-800: #075985;
+  --color-indigo-900: #0c4a6e;
+  --color-indigo-950: #082f49;
+
+  --animate-pulse-slow: pulse 8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  --animate-loader-shimmer: loader-shimmer 1.05s ease-in-out infinite;
+  --animate-fade-slide-in: fade-slide-in 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* 对齐 HeroUI v3 语义主题变量至 vocat 浅蓝品牌色 */
+:root,
+[data-theme="light"] {
+  --accent: oklch(0.685 0.169 237.323);
+  --accent-foreground: oklch(0.99 0 0);
+  --focus: var(--accent);
+}
+
+.dark,
+[data-theme="dark"] {
+  --accent: oklch(0.746 0.16 232.661);
+  --accent-foreground: oklch(0.18 0.02 240);
+  --focus: var(--accent);
+}

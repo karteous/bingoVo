@@ -11,8 +11,8 @@ export function UnauthenticatedShell({
   onToggleTheme: () => void;
 }) {
   return (
-    <div className="flex h-screen items-center justify-center bg-gray-100 transition-colors duration-300 dark:bg-gray-950">
-      <div className="absolute right-4 top-4 z-50 flex items-center gap-2">
+    <div className="relative flex min-h-[100dvh] w-full items-center justify-center overflow-hidden bg-gray-100 px-3 py-12 transition-colors duration-300 dark:bg-gray-950 sm:p-4">
+      <div className="absolute right-[max(1rem,env(safe-area-inset-right))] top-[max(1rem,env(safe-area-inset-top))] z-50 flex items-center gap-2">
         <LanguageSwitch />
         <SwitchDark isDark={isDark} onToggle={onToggleTheme} />
       </div>

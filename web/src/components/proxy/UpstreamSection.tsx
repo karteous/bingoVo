@@ -31,7 +31,41 @@ export function UpstreamSection({ rows, loading, error, onRetry, onEdit, onDelet
           </button>
         </div>
       ) : null}
-      <div className="overflow-x-auto">
+      <div className="divide-y divide-gray-100 dark:divide-white/10 md:hidden">
+        {rows.map((row) => (
+          <div key={row.id} className="space-y-3 p-4">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-semibold text-gray-900 dark:text-white">{row.name || row.id}</div>
+                <div className="mt-0.5 truncate font-mono text-xs text-gray-500 dark:text-gray-400">{row.addr}</div>
+              </div>
+              <Tag type={row.enabled ? "success" : "info"}>{row.enabled ? t("已启用") : t("已禁用")}</Tag>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-gray-500 dark:text-gray-400">
+              <span>{t("SIM / Profile 绑定")}：{row.bindingCount}</span>
+              {row.countryNames.length ? (
+                <div className="flex flex-wrap gap-1">
+                  {row.countryNames.map((countryName) => <Tag key={countryName} type="primary">{countryName}</Tag>)}
+                </div>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="small"
+                variant={row.enabled ? "warning" : "success"}
+                plain
+                icon={row.enabled ? <PauseRegular /> : <PlayRegular />}
+                loading={toggleBusyId === row.id}
+                onClick={() => onToggle(row)}
+              >{row.enabled ? t("禁用") : t("启用")}</Button>
+              <Button size="small" icon={<DesktopRegular />} onClick={() => onOpenBindings(row)}>{t("SIM / Profile 绑定")}</Button>
+              <Button size="small" icon={<EditRegular />} onClick={() => onEdit(row)}>{t("编辑")}</Button>
+              <Button size="small" variant="danger" plain icon={<DeleteRegular />} onClick={() => onDelete(row)}>{t("删除")}</Button>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="hidden overflow-x-auto md:block">
         <table className="w-full min-w-[760px] text-left text-sm">
           <thead className="border-b border-gray-100 bg-gray-50/70 text-xs uppercase tracking-wide text-gray-500 dark:border-white/10 dark:bg-white/[0.025]">
             <tr>

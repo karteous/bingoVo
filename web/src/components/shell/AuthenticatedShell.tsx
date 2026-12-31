@@ -5,6 +5,7 @@ import {
   CallRegular,
   DocumentTextRegular,
   GlobeRegular,
+  HistoryRegular,
   MailRegular,
   NavigationRegular,
   SendClockRegular,
@@ -94,6 +95,20 @@ export function AuthenticatedShell({
   }, [location.pathname]);
 
   const isSmsRoute = location.pathname === "/sms" || location.pathname.startsWith("/sms/");
+  const isSmsDetail = isSmsRoute && new URLSearchParams(location.search).has("contact");
+  const isPhoneRoute = location.pathname === "/phone" || location.pathname.startsWith("/phone/");
+  const isFullHeightRoute = isSmsRoute || isPhoneRoute;
+  const [smsFullscreen, setSmsFullscreen] = useState(false);
+
+  useEffect(() => {
+    const onFullscreen = (e: Event) => {
+      setSmsFullscreen(Boolean((e as CustomEvent<boolean>).detail));
+    };
+    window.addEventListener("vocat:sms-fullscreen", onFullscreen);
+    return () => window.removeEventListener("vocat:sms-fullscreen", onFullscreen);
+  }, []);
+
+  const hideMobileNav = isMobile && (isSmsDetail || (isSmsRoute && smsFullscreen));
 
   async function onLogout() {
     const ok = await confirmDialog(t("确认退出登录？"), t("提示"), {
@@ -206,16 +221,16 @@ export function AuthenticatedShell({
       )}
 
       <Drawer open={isMobile && mobileOpen} onClose={() => setMobileOpen(false)} className="mobile-drawer">
-        <div className="sidebar-shell relative h-full bg-white/95 backdrop-blur-md dark:bg-[#141418]/95">
-          <div className="flex h-16 items-center px-4">
+        <div className="sidebar-shell flex h-full flex-col bg-white/95 backdrop-blur-md dark:bg-[#141418]/95">
+          <div className="flex h-16 shrink-0 items-center px-4 pt-[env(safe-area-inset-top)]">
             <BrandLogo className="sidebar-brand-logo" />
             <div className="ml-3">
               <div className="sidebar-brand-title">vocat</div>
               <div className="text-[10px] font-medium leading-tight tracking-wide text-gray-400 dark:text-gray-500">{t("高通模块测试工具")}</div>
             </div>
           </div>
-          {menuList(false)}
-          <div className="absolute bottom-4 w-full space-y-2.5 px-3">
+          <div className="min-h-0 flex-1 overflow-y-auto pb-2">{menuList(false)}</div>
+          <div className="shrink-0 space-y-2.5 border-t border-gray-200/60 px-3 pt-2.5 pb-[max(1rem,env(safe-area-inset-bottom))] dark:border-white/10">
             <div className="flex items-center justify-between px-1">
               <VersionBadge />
               <div className="flex items-center gap-2">
@@ -254,58 +269,68 @@ export function AuthenticatedShell({
         )}
         <main
           className={cx(
-            "min-h-0 flex-1 bg-gray-50/50 p-4 dark:bg-transparent sm:p-6",
-            isSmsRoute ? "flex flex-col overflow-hidden" : "overflow-auto",
+            "min-h-0 flex-1 bg-gray-50/50 dark:bg-transparent",
+            isMobile
+              ? hideMobileNav
+                ? "px-3 pt-[max(0.5rem,env(safe-area-inset-top))] pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+                : "px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[calc(5.25rem+env(safe-area-inset-bottom))]"
+              : "p-4 sm:p-6",
+            isFullHeightRoute ? "flex flex-col overflow-hidden" : "overflow-auto",
           )}
         >
-          <div className={cx("mx-auto w-full", isSmsRoute ? "flex min-h-0 flex-1 flex-col" : "main-inner")}>
+          <div className={cx("mx-auto w-full", isFullHeightRoute ? "flex min-h-0 flex-1 flex-col" : "main-inner")}>
             <ErrorBoundary title={t("页面渲染失败")}>
               <Outlet />
             </ErrorBoundary>
           </div>
         </main>
-        {isMobile && (
-          <nav
-            aria-label={t("底部导航")}
-            className="ui-glass grid shrink-0 grid-cols-5 border-t border-gray-200/70 px-1 pt-2 pb-[max(0.6rem,env(safe-area-inset-bottom))] dark:border-white/10"
-          >
-            {[
-              { to: "/phone", label: "电话", icon: CallRegular },
-              { to: "/sms", label: "短信", icon: MailRegular },
-              { to: "/devices", label: "设备", icon: RouterRegular },
-              { to: "/", label: "仪表盘", icon: BoardRegular, end: true },
-            ].map((item) => {
-              const Icon = item.icon;
-              return (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  end={item.end}
-                  className={({ isActive }) =>
-                    cx(
-                      "flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 text-xs font-medium transition-colors",
-                      isActive
-                        ? "text-sky-600 dark:text-sky-400"
-                        : "text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200",
-                    )
-                  }
+        {isMobile && !hideMobileNav && (() => {
+          const isHistoryTab =
+            location.pathname === "/phone" &&
+            new URLSearchParams(location.search).get("tab") === "history";
+          const items = [
+            { to: "/phone", label: "电话", icon: CallRegular, active: location.pathname === "/phone" && !isHistoryTab },
+            { to: "/phone?tab=history", label: "最近", icon: HistoryRegular, active: isHistoryTab },
+            { to: "/sms", label: "短信", icon: MailRegular, active: location.pathname === "/sms" || location.pathname.startsWith("/sms/") },
+            { to: "/devices", label: "设备", icon: RouterRegular, active: location.pathname === "/devices" || location.pathname.startsWith("/devices/") },
+          ];
+          return (
+            <div className="pointer-events-none fixed inset-x-0 bottom-0 z-40 px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+              <nav
+                aria-label={t("底部导航")}
+                className="pointer-events-auto mx-auto grid w-full max-w-[400px] grid-cols-5 items-center gap-1 rounded-full border border-white/70 bg-surface/80 p-1.5 shadow-[0_12px_32px_rgba(15,23,42,0.12),0_2px_8px_rgba(15,23,42,0.06)] backdrop-blur-2xl dark:border-white/12 dark:bg-surface/75 dark:shadow-[0_12px_36px_rgba(0,0,0,0.5)]"
+              >
+                {items.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <NavLink
+                      key={item.to}
+                      to={item.to}
+                      className={cx(
+                        "flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-full px-1 py-1 text-[11px] transition-all duration-200 active:scale-95",
+                        item.active
+                          ? "bg-accent/14 font-semibold text-accent shadow-xs dark:bg-accent/20"
+                          : "font-medium text-muted hover:bg-default/35 hover:text-foreground",
+                      )}
+                    >
+                      <Icon className="h-[20px] w-[20px]" />
+                      <span className="truncate leading-none">{t(item.label)}</span>
+                    </NavLink>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setMobileOpen(true)}
+                  aria-label={t("打开侧边栏")}
+                  className="flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-full px-1 py-1 text-[11px] font-medium text-muted transition-all duration-200 hover:bg-default/35 hover:text-foreground active:scale-95"
                 >
-                  <Icon className="h-6 w-6" />
-                  <span className="truncate">{t(item.label)}</span>
-                </NavLink>
-              );
-            })}
-            <button
-              type="button"
-              onClick={() => setMobileOpen(true)}
-              aria-label={t("打开侧边栏")}
-              className="flex flex-col items-center justify-center gap-1 rounded-xl py-1.5 text-xs font-medium text-gray-500 transition-colors hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200"
-            >
-              <NavigationRegular className="h-6 w-6" />
-              <span className="truncate">{t("菜单")}</span>
-            </button>
-          </nav>
-        )}
+                  <NavigationRegular className="h-[20px] w-[20px]" />
+                  <span className="truncate leading-none">{t("菜单")}</span>
+                </button>
+              </nav>
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

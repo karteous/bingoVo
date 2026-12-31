@@ -200,9 +200,10 @@ export default function DevicesPage() {
         setLastOkAt(Date.now());
         if (manual) setListError(null);
         const urlDevice = (searchParamsRef.current.get("device") || "").trim();
+        const mobileViewport = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 767px)").matches;
         let next = selectedIdRef.current;
         if (urlDevice) next = urlDevice;
-        else if (!next && devices.length) next = devices[0].id;
+        else if (!next && devices.length && !mobileViewport) next = devices[0].id;
         else if (next && devices.length === 0) next = "";
         if (next !== selectedIdRef.current) {
           setSelectedId(next);
@@ -543,8 +544,11 @@ export default function DevicesPage() {
     if (dev && dev !== selectedIdRef.current) {
       setSelectedId(dev);
       void Promise.all([loadDetail(dev), loadConfig(dev)]);
+    } else if (!dev && isMobile && selectedIdRef.current) {
+      setSelectedId("");
+      setDetail(null);
     }
-  }, [searchParams, loadDetail, loadConfig]);
+  }, [searchParams, loadDetail, loadConfig, isMobile]);
 
   // Initial load + background polling.
   useEffect(() => {
@@ -701,28 +705,58 @@ export default function DevicesPage() {
 
   return (
     <div className="devices-page mx-auto w-full max-w-[1500px]">
-      <PageHeader
-        title={t("设备管理")}
-        subtitle={t("接管 EC20 模组并执行射频、网络、SIM 与终端功能检测")}
-        actions={
-          <div className="flex items-center gap-2">
-            <RefreshButton loading={listLoading} onClick={refreshAll} />
-            <Button loading={rescanning} onClick={handleRescan} icon={<ArrowSyncRegular />}>
-              {t("重新扫描")}
-            </Button>
-            <Button
-              variant="primary"
-              onClick={openAddDialog}
-              disabled={addAtLimit}
-              title={addAtLimit ? t("设备数量已达上限，无法继续添加") : undefined}
-              className="!border-0"
-              icon={<AddRegular />}
-            >
-              {t("添加设备")}
-            </Button>
+      {!(isMobile && selectedId && detail) ? (
+        isMobile ? (
+          <div className="mb-3 flex items-center justify-between gap-2 pt-0.5">
+            <h1 className="text-2xl font-bold tracking-tight text-foreground">{t("设备")}</h1>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={listLoading}
+                onClick={() => void refreshAll()}
+                title={t("刷新")}
+                aria-label={t("刷新")}
+                className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted transition hover:bg-default/40 hover:text-foreground active:scale-95 disabled:opacity-50"
+              >
+                <ArrowSyncRegular className={`h-[18px] w-[18px] ${listLoading ? "animate-spin" : ""}`} />
+              </button>
+              <button
+                type="button"
+                disabled={addAtLimit}
+                onClick={openAddDialog}
+                title={addAtLimit ? t("设备数量已达上限，无法继续添加") : t("添加设备")}
+                aria-label={t("添加设备")}
+                className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-accent text-accent-foreground shadow-sm transition hover:brightness-105 active:scale-95 disabled:opacity-50"
+              >
+                <AddRegular className="h-[18px] w-[18px]" />
+              </button>
+            </div>
           </div>
-        }
-      />
+        ) : (
+          <PageHeader
+            title={t("设备管理")}
+            subtitle={t("接管 EC20 模组并执行射频、网络、SIM 与终端功能检测")}
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                <RefreshButton loading={listLoading} onClick={refreshAll} />
+                <Button loading={rescanning} onClick={handleRescan} icon={<ArrowSyncRegular />}>
+                  {t("重新扫描")}
+                </Button>
+                <Button
+                  variant="primary"
+                  onClick={openAddDialog}
+                  disabled={addAtLimit}
+                  title={addAtLimit ? t("设备数量已达上限，无法继续添加") : undefined}
+                  className="!border-0"
+                  icon={<AddRegular />}
+                >
+                  {t("添加设备")}
+                </Button>
+              </div>
+            }
+          />
+        )
+      ) : null}
       {listError ? (
         <ErrorState
           className="mb-4"
@@ -755,9 +789,14 @@ export default function DevicesPage() {
         )}
         <div className={`min-w-0 space-y-4 ${isMobile && selectedId ? "" : isMobile ? "hidden" : ""}`}>
           {isMobile && selectedId && detail ? (
-            <Button variant="text" onClick={handleBackToList} icon={<ChevronLeftRegular />}>
-              {t("返回")}
-            </Button>
+            <button
+              type="button"
+              onClick={handleBackToList}
+              className="inline-flex cursor-pointer items-center gap-0.5 rounded-lg py-1 pr-2 text-sm font-medium text-accent transition active:opacity-60"
+            >
+              <ChevronLeftRegular className="h-5 w-5" />
+              <span>{t("返回")}</span>
+            </button>
           ) : null}
           {detail ? (
             <>
@@ -776,7 +815,7 @@ export default function DevicesPage() {
 				wifiCallingOnly={isReader}
 				modemControlOnly={isNative410}
               />
-              <div className="device-detail-tabs ui-card p-6">
+              <div className="device-detail-tabs md:ui-card md:p-6">
                 <Tabs tabs={tabItems} value={activeTab} onChange={handleTabChange} />
                 <div className="mt-5">
                   {activeTab === "overview" ? overviewNode : null}

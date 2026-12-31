@@ -453,7 +453,37 @@ export default function AutomaticTasksPage() {
       />
 
       <div className="ui-card overflow-hidden">
-        <div className="overflow-x-auto">
+        <div className="divide-y divide-gray-100 dark:divide-white/10 md:hidden">
+          {tasks.map((task) => (
+            <div key={task.id} className="space-y-3 p-4">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Switch checked={task.enabled} loading={busy === task.id} size="small" onChange={() => void toggle(task)} />
+                  <span className="truncate text-sm font-semibold text-gray-900 dark:text-white">{task.name}</span>
+                </div>
+                <Tag type={task.environment === "vowifi" ? "primary" : "warning"}>{environmentLabel(task.environment)}</Tag>
+              </div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs text-gray-600 dark:text-gray-300">
+                <div className="truncate"><span className="text-gray-400">{t("设备")}：</span>{deviceByID.get(task.deviceId)?.name || task.deviceId}</div>
+                <div className="truncate font-mono"><span className="font-sans text-gray-400">ICCID：</span>…{task.profileIccid.slice(-8)}</div>
+                <div className="truncate"><span className="text-gray-400">{t("类型")}：</span>{taskTypeLabel(task.taskType)}</div>
+                <div className="truncate"><span className="text-gray-400">{t("周期")}：</span>{t("每 {days} 天").replace("{days}", String(task.intervalDays))} · {task.runTime}</div>
+                <div className="col-span-2 truncate"><span className="text-gray-400">{t("下次执行")}：</span>{formatDateTime(task.nextRunAt)}</div>
+                <div className="col-span-2 flex flex-wrap items-center gap-2">
+                  <span className="text-gray-400">{t("上次结果")}：</span>
+                  {task.lastStatus ? <Tag type={task.lastStatus === "success" ? "success" : "danger"}>{task.lastStatus === "success" ? t("成功") : t("失败")}</Tag> : <span className="text-gray-400">--</span>}
+                  {task.lastError ? <span className="truncate text-red-500" title={task.lastError}>{task.lastError}</span> : null}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button size="small" icon={<PlayRegular />} loading={busy === task.id} onClick={() => void runNow(task)}>{t("立即执行")}</Button>
+                <Button size="small" icon={<EditRegular />} onClick={() => edit(task)}>{t("编辑")}</Button>
+                <Button size="small" variant="danger" plain icon={<DeleteRegular />} loading={busy === task.id} onClick={() => void remove(task)}>{t("删除")}</Button>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full min-w-[1040px] text-left text-sm">
             <thead className="border-b border-gray-100 bg-gray-50/70 text-xs uppercase tracking-wide text-gray-500 dark:border-white/10 dark:bg-white/[0.025]">
               <tr>
@@ -509,8 +539,26 @@ export default function AutomaticTasksPage() {
       </div>
 
       <div className="ui-card mt-5 overflow-hidden">
-        <div className="border-b border-gray-100 px-5 py-4 dark:border-white/10"><h3 className="font-bold">{t("最近执行记录")}</h3></div>
-        <div className="overflow-x-auto">
+        <div className="border-b border-gray-100 px-4 py-3 dark:border-white/10 sm:px-5 sm:py-4"><h3 className="font-bold">{t("最近执行记录")}</h3></div>
+        <div className="divide-y divide-gray-100 dark:divide-white/10 md:hidden">
+          {runs.map((run) => (
+            <div key={run.id} className="space-y-1.5 p-4 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-sm font-medium text-gray-900 dark:text-white">{taskByID.get(run.taskId)?.name || `#${run.taskId}`}</span>
+                <Tag type={run.status === "success" ? "success" : run.status === "failed" ? "danger" : run.status === "running" ? "warning" : "info"}>{({ queued: t("排队中"), running: t("执行中"), success: t("成功"), failed: t("失败") })[run.status]}</Tag>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-gray-500 dark:text-gray-400">
+                <span>{deviceByID.get(run.deviceId)?.name || run.deviceId}</span>
+                <span>{formatDateTime(run.scheduledAt)}</span>
+                <span>{t("尝试次数")}：{run.attempts}</span>
+              </div>
+              {run.error || run.output ? (
+                <div className={run.error ? "break-words text-red-500" : "break-words text-gray-600 dark:text-gray-300"}>{run.error || run.output}</div>
+              ) : null}
+            </div>
+          ))}
+        </div>
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full min-w-[800px] text-left text-sm">
             <thead className="bg-gray-50/70 text-xs text-gray-500 dark:bg-white/[0.025]"><tr><th className="px-4 py-3">{t("任务")}</th><th className="px-4 py-3">{t("设备")}</th><th className="px-4 py-3">{t("状态")}</th><th className="px-4 py-3">{t("排队时间")}</th><th className="px-4 py-3">{t("尝试次数")}</th><th className="px-4 py-3">{t("结果")}</th></tr></thead>
             <tbody className="divide-y divide-gray-100 dark:divide-white/10">

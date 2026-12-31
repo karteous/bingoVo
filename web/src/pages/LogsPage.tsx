@@ -365,7 +365,7 @@ export default function LogsPage() {
       <div className="ui-card overflow-hidden">
         <div
           ref={logContainerRef}
-          className="h-[60vh] min-h-[280px] overflow-auto font-mono text-sm bg-gray-900 dark:bg-black text-gray-100 p-4"
+          className="h-[60dvh] min-h-[280px] overflow-auto bg-gray-900 p-3 font-mono text-xs text-gray-100 dark:bg-black sm:h-[60vh] sm:p-4 sm:text-sm"
         >
           {filtered.length === 0 ? (
             <div className="text-gray-500 text-center py-8">

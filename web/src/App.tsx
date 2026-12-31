@@ -35,6 +35,11 @@ function useTheme() {
   });
   useEffect(() => {
     document.documentElement.classList.toggle("dark", isDark);
+    document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
+    const color = isDark ? "#101014" : "#f9fafb";
+    document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => {
+      meta.setAttribute("content", color);
+    });
     try {
       localStorage.setItem(THEME_KEY, isDark ? "dark" : "light");
     } catch {
@@ -98,10 +103,33 @@ function AppRoot() {
     setShowDisclaimer(false);
   }
 
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const syncViewport = () => {
+      document.documentElement.style.setProperty("--app-height", `${Math.round(vv.height)}px`);
+      // 防止 iOS Safari 弹出软键盘后把页面整体上推留出底部空白
+      if (vv.offsetTop > 0 && window.scrollY > 0) {
+        window.scrollTo(0, 0);
+      }
+    };
+    syncViewport();
+    vv.addEventListener("resize", syncViewport);
+    vv.addEventListener("scroll", syncViewport);
+    return () => {
+      vv.removeEventListener("resize", syncViewport);
+      vv.removeEventListener("scroll", syncViewport);
+      document.documentElement.style.removeProperty("--app-height");
+    };
+  }, []);
+
   if (!ready) return <LoadingScreen />;
 
   return (
-    <div className="h-[100dvh] w-full overflow-hidden bg-gray-50 font-sans text-gray-900 transition-colors duration-300 selection:bg-indigo-500 selection:text-white dark:bg-[#101014] dark:text-gray-100">
+    <div
+      style={{ height: "var(--app-height, 100dvh)" }}
+      className="w-full overflow-hidden bg-gray-50 font-sans text-gray-900 transition-colors duration-300 selection:bg-indigo-500 selection:text-white dark:bg-[#101014] dark:text-gray-100"
+    >
       <Routes>
         <Route path="/login" element={<LoginLayout isDark={isDark} onToggleTheme={toggle} />}>
           <Route index element={<LoginPage />} />
