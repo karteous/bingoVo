@@ -1005,3 +1005,40 @@ func TestSyncModemSMSClearsStaleIncompleteMultipart(t *testing.T) {
 		t.Fatalf("stored messages = %#v, want one incomplete, non-notifiable row", stored)
 	}
 }
+
+func TestSyncModemSMSReassemblesOutOfOrderSlotsInSameScan(t *testing.T) {
+	receivedAt := time.Unix(1_700_000_000, 0).UTC()
+	// Segment 2 occupies a lower storage slot than segment 1 (out-of-order delivery).
+	fixture := newMultipartSyncFixture(
+		t,
+		multipartSegment(5, 2, "part two", &receivedAt),
+		multipartSegment(6, 1, "part one ", &receivedAt),
+	)
+	fixture.scan()
+	stored := fixture.stored()
+	if len(stored) != 1 || stored[0].Body != "part one part two" ||
+		!store.ConcatSMSReadyToNotify(stored[0].MessageID, stored[0].Extra) {
+		t.Fatalf("stored messages = %#v, want one merged message in sequence order", stored)
+	}
+}
+
+func TestSyncModemSMSReassemblesOutOfOrderAcrossScans(t *testing.T) {
+	receivedAt := time.Unix(1_700_000_000, 0).UTC()
+	// First scan only sees segment 2 in slot 5 (stored as pending:5).
+	fixture := newMultipartSyncFixture(t, multipartSegment(5, 2, "part two", &receivedAt))
+	fixture.scan()
+	if stored := fixture.stored(); len(stored) != 1 || store.ConcatSMSReadyToNotify(stored[0].MessageID, stored[0].Extra) {
+		t.Fatalf("after first scan = %#v, want one incomplete pending row", stored)
+	}
+
+	// Second scan discovers segment 1 in a higher slot 6; it must absorb pending:5.
+	fixture.controller.mu.Lock()
+	fixture.controller.storedMessages = append(fixture.controller.storedMessages, multipartSegment(6, 1, "part one ", &receivedAt))
+	fixture.controller.mu.Unlock()
+	fixture.scan()
+	stored := fixture.stored()
+	if len(stored) != 1 || stored[0].Body != "part one part two" ||
+		!store.ConcatSMSReadyToNotify(stored[0].MessageID, stored[0].Extra) {
+		t.Fatalf("after second scan = %#v, want one complete merged message without orphan", stored)
+	}
+}

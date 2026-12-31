@@ -185,6 +185,30 @@ func saveSMSMessage(
 				value.MessageID,
 			))
 		}
+		if errors.Is(existingErr, ErrNotFound) && strings.HasPrefix(value.MessageID, ConcatMessageIDPrefix+"cellular_at:") &&
+			!strings.HasPrefix(value.MessageID, ConcatMessageIDPrefix+"cellular_at:pending:") {
+			// When segment 2 arrived before segment 1 across two separate scans,
+			// the earlier scan stored an incomplete "cellular_at:pending:<slot>" row.
+			// Reattach that partial row once segment 1 establishes the real slot id
+			// instead of leaving an orphaned tail above segment 1.
+			rest := strings.TrimPrefix(value.MessageID, ConcatMessageIDPrefix+"cellular_at:")
+			if sep := strings.IndexByte(rest, ':'); sep > 0 {
+				suffix := rest[sep:]
+				pendingPattern := ConcatMessageIDPrefix + "cellular_at:pending:%" + suffix
+				candidate, candErr := scanSMSMessage(executor.QueryRowContext(
+					ctx,
+					smsMessageSelect+` WHERE
+						COALESCE(NULLIF(modem_imei, ''), 'device:' || device_id) = ?
+						AND message_id LIKE ?
+						ORDER BY id DESC LIMIT 1`,
+					hardwareKey,
+					pendingPattern,
+				))
+				if candErr == nil && !ConcatSMSReadyToNotify(candidate.MessageID, candidate.Extra) {
+					existing, existingErr = candidate, nil
+				}
+			}
+		}
 		if existingErr != nil && !errors.Is(existingErr, ErrNotFound) {
 			return SMSMessage{}, fmt.Errorf("read existing concatenated SMS: %w", existingErr)
 		}

@@ -1275,9 +1275,16 @@ func (s *Server) smsLocalPhone(
 // single long SMS into several rows. The real first-segment slot also keeps
 // messages that reuse the same UDH reference in distinct groups.
 func modemSMSConcatSources(messages []device.SMSMessage) map[string]string {
-	firstSlots := make(map[string][]int)
+	type firstEntry struct {
+		index int
+		ts    *time.Time
+	}
+	firstByKey := make(map[string][]firstEntry)
+	seenFirstSlot := make(map[string]map[int]bool)
+	minSlotByKey := make(map[string]int)
+
 	for _, message := range messages {
-		if message.Concat == nil || message.Concat.Total <= 1 || message.Concat.Sequence != 1 {
+		if message.Concat == nil || message.Concat.Total <= 1 {
 			continue
 		}
 		peer := firstNonEmpty(message.From, message.To)
@@ -1285,10 +1292,66 @@ func modemSMSConcatSources(messages []device.SMSMessage) map[string]string {
 			continue
 		}
 		key := modemSMSConcatKey(message, peer)
-		firstSlots[key] = append(firstSlots[key], message.Index)
+		if prev, ok := minSlotByKey[key]; !ok || message.Index < prev {
+			minSlotByKey[key] = message.Index
+		}
+		if message.Concat.Sequence != 1 {
+			continue
+		}
+		if seenFirstSlot[key] == nil {
+			seenFirstSlot[key] = make(map[int]bool)
+		}
+		if seenFirstSlot[key][message.Index] {
+			continue
+		}
+		seenFirstSlot[key][message.Index] = true
+		firstByKey[key] = append(firstByKey[key], firstEntry{
+			index: message.Index,
+			ts:    message.ServiceCenterTimestamp,
+		})
 	}
-	for key := range firstSlots {
-		sort.Ints(firstSlots[key])
+	for key := range firstByKey {
+		sort.Slice(firstByKey[key], func(i, j int) bool {
+			return firstByKey[key][i].index < firstByKey[key][j].index
+		})
+	}
+
+	pickFirstSlot := func(message device.SMSMessage, entries []firstEntry) int {
+		if len(entries) == 1 {
+			// Only one seq=1 exists for this (peer, ref, total) in the current scan;
+			// attach out-of-order / wrapped-slot segments regardless of index order.
+			return entries[0].index
+		}
+		chosen := -1
+		for _, entry := range entries {
+			if entry.index > message.Index {
+				break
+			}
+			chosen = entry.index
+		}
+		if chosen >= 0 {
+			return chosen
+		}
+		// Fallback for reused reference where this segment arrived at a lower slot
+		// than every seq=1: match the closest timestamp when available.
+		bestIndex := entries[0].index
+		if message.ServiceCenterTimestamp != nil {
+			var bestDiff time.Duration = -1
+			for _, entry := range entries {
+				if entry.ts == nil {
+					continue
+				}
+				diff := message.ServiceCenterTimestamp.Sub(*entry.ts)
+				if diff < 0 {
+					diff = -diff
+				}
+				if bestDiff < 0 || diff < bestDiff {
+					bestDiff = diff
+					bestIndex = entry.index
+				}
+			}
+		}
+		return bestIndex
 	}
 
 	result := make(map[string]string)
@@ -1300,15 +1363,13 @@ func modemSMSConcatSources(messages []device.SMSMessage) map[string]string {
 		if peer == "" {
 			continue
 		}
+		key := modemSMSConcatKey(message, peer)
+		entries := firstByKey[key]
 		source := ""
-		for _, firstSlot := range firstSlots[modemSMSConcatKey(message, peer)] {
-			if firstSlot > message.Index {
-				break
-			}
-			source = fmt.Sprintf("cellular_at:%d", firstSlot)
-		}
-		if source == "" {
-			source = fmt.Sprintf("cellular_at:pending:%d", message.Index)
+		if len(entries) > 0 {
+			source = fmt.Sprintf("cellular_at:%d", pickFirstSlot(message, entries))
+		} else {
+			source = fmt.Sprintf("cellular_at:pending:%d", minSlotByKey[key])
 		}
 		result[modemSMSStorageKey(message)] = source
 	}
